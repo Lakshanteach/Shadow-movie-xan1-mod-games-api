@@ -1,7 +1,7 @@
-// Game Info, Cover Image, Rating & Screenshots Worker (/health, /search, /game, /screenshots)
+// Zero-key Game Info, Cover Image, Rating, Screenshots (ss) & Download (dl) Worker
 
 const CREATOR = "👨‍💻 SHADOW MOVIE X MAIN OWNER 👨‍💻";
-const CACHE_TTL_SEC = 900; // 15 minutes cache
+const CACHE_TTL_SEC = 900;
 
 function jsonRes(payload, status = 200, cacheStatus = "MISS") {
   return new Response(
@@ -27,6 +27,15 @@ function jsonRes(payload, status = 200, cacheStatus = "MISS") {
   );
 }
 
+function isSafeHttpUrl(raw = "") {
+  try {
+    const u = new URL(String(raw || "").trim());
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch (_) {
+    return false;
+  }
+}
+
 async function fetchJson(url, timeoutMs = 8000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -34,7 +43,7 @@ async function fetchJson(url, timeoutMs = 8000) {
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; ShadowGameInfoAPI/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; ShadowGameAPI/2.1)",
         Accept: "application/json",
       },
       cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
@@ -49,158 +58,335 @@ async function fetchJson(url, timeoutMs = 8000) {
   }
 }
 
-function normalizeSearchGame(item = {}) {
-  const screenshots = Array.isArray(item.short_screenshots)
-    ? item.short_screenshots.map((s) => s.image).filter(Boolean)
+async function fetchSteamDetails(steamAppId) {
+  if (!steamAppId) return null;
+  const url = `https://store.steampowered.com/api/appdetails?appids=${encodeURIComponent(
+    steamAppId
+  )}&l=english`;
+  const res = await fetchJson(url, 8000);
+  const entry = res.ok ? res.data?.[String(steamAppId)] : null;
+  if (!entry?.success || !entry?.data) return null;
+
+  const d = entry.data;
+  const screenshots = Array.isArray(d.screenshots)
+    ? d.screenshots.map((s) => s.path_full || s.path_thumbnail).filter(Boolean)
+    : [];
+  const movies = Array.isArray(d.movies)
+    ? d.movies.map((m) => m.mp4?.max || m.mp4?.["480"] || m.webm?.max).filter(Boolean)
     : [];
 
   return {
-    id: item.id || null,
-    slug: item.slug || null,
-    title: item.name || null,
-    released: item.released || null,
-    rating: item.rating ?? null,
-    ratingTop: item.rating_top ?? 5,
-    ratingsCount: item.ratings_count ?? 0,
-    metacritic: item.metacritic ?? null,
-    playtime: item.playtime ?? 0,
-    image: item.background_image || screenshots[0] || null,
+    title: d.name || null,
+    description:
+      d.short_description ||
+      (d.detailed_description ? d.detailed_description.replace(/<[^>]+>/g, " ").trim() : null),
+    about: d.about_the_game ? d.about_the_game.replace(/<[^>]+>/g, " ").trim() : null,
+    released: d.release_date?.date || null,
+    isFree: Boolean(d.is_free),
+    image: d.header_image || d.capsule_imagev5 || screenshots[0] || null,
     screenshots,
     ss: screenshots,
-    platforms: Array.isArray(item.platforms)
-      ? item.platforms.map((p) => p?.platform?.name).filter(Boolean)
+    trailers: movies,
+    developers: Array.isArray(d.developers) ? d.developers : [],
+    publishers: Array.isArray(d.publishers) ? d.publishers : [],
+    genres: Array.isArray(d.genres) ? d.genres.map((g) => g.description).filter(Boolean) : [],
+    categories: Array.isArray(d.categories)
+      ? d.categories.map((c) => c.description).filter(Boolean)
       : [],
-    genres: Array.isArray(item.genres)
-      ? item.genres.map((g) => g?.name).filter(Boolean)
-      : [],
+    platforms: [
+      ...(d.platforms?.windows ? ["PC (Windows)"] : []),
+      ...(d.platforms?.mac ? ["macOS"] : []),
+      ...(d.platforms?.linux ? ["Linux"] : []),
+    ],
+    metacritic: d.metacritic?.score ?? null,
+    website: d.website || null,
+    steamUrl: `https://store.steampowered.com/app/${steamAppId}/`,
   };
 }
 
-async function searchGames(query = "", page = 1, pageSize = 10) {
+async function fetchCheapSharkList(query, limit = 10) {
+  const url = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
+    query
+  )}&limit=${limit}`;
+  const res = await fetchJson(url, 8000);
+  if (!res.ok || !Array.isArray(res.data)) return [];
+  return res.data.map((item) => ({
+    id: item.gameID || null,
+    steamAppId: item.steamAppID || null,
+    title: item.external || null,
+    cheapestPrice: item.cheapest || null,
+    cheapestDealId: item.cheapestDealID || null,
+    image: item.thumb || null,
+    screenshots: item.thumb ? [item.thumb] : [],
+    ss: item.thumb ? [item.thumb] : [],
+    dealUrl: item.cheapestDealID
+      ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(item.cheapestDealID)}`
+      : null,
+  }));
+}
+
+async function fetchWikipediaGameInfo(query) {
+  const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    `${query} video game`
+  )}&format=json&origin=*`;
+  const sRes = await fetchJson(searchUrl, 7000);
+  const firstTitle = sRes.ok ? sRes.data?.query?.search?.[0]?.title : null;
+  if (!firstTitle) return null;
+
+  const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+    firstTitle
+  )}`;
+  const sumRes = await fetchJson(summaryUrl, 7000);
+  if (!sumRes.ok || !sumRes.data) return null;
+
+  const mediaUrl = `https://en.wikipedia.org/api/rest_v1/page/media-list/${encodeURIComponent(
+    firstTitle
+  )}`;
+  const mediaRes = await fetchJson(mediaUrl, 7000);
+
+  const mediaImages =
+    mediaRes.ok && Array.isArray(mediaRes.data?.items)
+      ? mediaRes.data.items
+          .filter((it) => it.type === "image")
+          .flatMap((it) => (Array.isArray(it.srcset) ? it.srcset.map((x) => x.src) : []))
+          .filter((src) => typeof src === "string" && isSafeHttpUrl(src))
+          .filter((v, i, a) => a.indexOf(v) === i)
+          .slice(0, 15)
+      : [];
+
+  const mainImg =
+    sumRes.data?.originalimage?.source ||
+    sumRes.data?.thumbnail?.source ||
+    mediaImages[0] ||
+    null;
+
+  return {
+    title: sumRes.data?.title || firstTitle,
+    description: sumRes.data?.extract || null,
+    image: mainImg,
+    screenshots: mediaImages,
+    ss: mediaImages,
+    wikiUrl: sumRes.data?.content_urls?.desktop?.page || null,
+  };
+}
+
+function buildDownloads({ steam, csItem, wiki, customDlUrl, title }) {
+  const downloads = [];
+
+  if (customDlUrl && isSafeHttpUrl(customDlUrl)) {
+    downloads.push({
+      label: "Direct / Custom Download",
+      type: "direct",
+      url: customDlUrl.trim(),
+    });
+  }
+
+  if (steam?.steamUrl && isSafeHttpUrl(steam.steamUrl)) {
+    downloads.push({
+      label: "Steam Store",
+      type: "store",
+      url: steam.steamUrl,
+    });
+  }
+
+  if (csItem?.dealUrl && isSafeHttpUrl(csItem.dealUrl)) {
+    downloads.push({
+      label: "Store Deal / Link",
+      type: "deal",
+      url: csItem.dealUrl,
+    });
+  }
+
+  if (steam?.website && isSafeHttpUrl(steam.website)) {
+    downloads.push({
+      label: "Official Website",
+      type: "official",
+      url: steam.website,
+    });
+  }
+
+  const queryText = encodeURIComponent(`${title || ""} download`.trim());
+  downloads.push({
+    label: "Web Search Download",
+    type: "search",
+    url: `https://www.google.com/search?q=${queryText}`,
+  });
+
+  const primaryDl = downloads[0]?.url || null;
+  const dlLinks = downloads.map((d) => d.url);
+
+  return {
+    dl: primaryDl,
+    download: primaryDl,
+    downloadUrl: primaryDl,
+    dlLinks,
+    downloads,
+  };
+}
+
+async function searchGames(query, limit = 10, customDlUrl = "") {
   const q = String(query || "").trim();
-  const safePage = Math.max(1, parseInt(page, 10) || 1);
-  const safeSize = Math.min(20, Math.max(1, parseInt(pageSize, 10) || 10));
+  const safeLimit = Math.min(20, Math.max(1, parseInt(limit, 10) || 10));
 
-  const apiUrl = `https://api.rawg.io/api/games?search=${encodeURIComponent(
-    q
-  )}&page=${safePage}&page_size=${safeSize}`;
+  const [csList, wiki] = await Promise.all([
+    fetchCheapSharkList(q, safeLimit),
+    fetchWikipediaGameInfo(q),
+  ]);
 
-  const res = await fetchJson(apiUrl, 8000);
-  if (!res.ok || !Array.isArray(res.data?.results)) {
+  const results = csList.map((g, idx) => {
+    const steamImg = g.steamAppId
+      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${g.steamAppId}/header.jpg`
+      : null;
+    const bestImg = steamImg || g.image || (idx === 0 ? wiki?.image : null) || null;
+    const ss = [
+      ...(steamImg ? [steamImg] : []),
+      ...(g.image ? [g.image] : []),
+      ...(idx === 0 && Array.isArray(wiki?.screenshots) ? wiki.screenshots : []),
+    ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+
+    const dlPack = buildDownloads({
+      steam: g.steamAppId
+        ? { steamUrl: `https://store.steampowered.com/app/${g.steamAppId}/` }
+        : null,
+      csItem: g,
+      wiki: idx === 0 ? wiki : null,
+      customDlUrl: idx === 0 ? customDlUrl : "",
+      title: g.title || q,
+    });
+
+    return {
+      id: g.id,
+      steamAppId: g.steamAppId,
+      title: g.title,
+      cheapestPrice: g.cheapestPrice,
+      image: bestImg,
+      screenshots: ss,
+      ss,
+      dl: dlPack.dl,
+      download: dlPack.download,
+      downloadUrl: dlPack.downloadUrl,
+      downloads: dlPack.downloads,
+    };
+  });
+
+  if (results.length === 0 && wiki?.title) {
+    const dlPack = buildDownloads({
+      steam: null,
+      csItem: null,
+      wiki,
+      customDlUrl,
+      title: wiki.title,
+    });
+    results.push({
+      id: null,
+      steamAppId: null,
+      title: wiki.title,
+      cheapestPrice: null,
+      image: wiki.image,
+      screenshots: wiki.screenshots || [],
+      ss: wiki.ss || [],
+      dl: dlPack.dl,
+      download: dlPack.download,
+      downloadUrl: dlPack.downloadUrl,
+      downloads: dlPack.downloads,
+    });
+  }
+
+  return {
+    ok: results.length > 0,
+    query: q,
+    totalReturned: results.length,
+    results,
+    ...(results.length === 0 ? { error: `No games found for "${q}"` } : {}),
+  };
+}
+
+async function getGameFullInfo({ query = "", steamAppId = "", customDlUrl = "" }) {
+  const q = String(query || "").trim();
+  let appId = steamAppId ? String(steamAppId).trim() : "";
+
+  const [csList, wiki] = await Promise.all([
+    q ? fetchCheapSharkList(q, 5) : Promise.resolve([]),
+    q ? fetchWikipediaGameInfo(q) : Promise.resolve(null),
+  ]);
+
+  if (!appId && csList.length > 0) {
+    const withSteam = csList.find((x) => x.steamAppId);
+    if (withSteam) appId = String(withSteam.steamAppId);
+  }
+
+  const steam = appId ? await fetchSteamDetails(appId) : null;
+
+  const screenshots = [
+    ...(Array.isArray(steam?.screenshots) ? steam.screenshots : []),
+    ...(Array.isArray(wiki?.screenshots) ? wiki.screenshots : []),
+    ...(csList[0]?.image ? [csList[0].image] : []),
+  ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+
+  const image =
+    steam?.image ||
+    wiki?.image ||
+    (appId
+      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`
+      : null) ||
+    csList[0]?.image ||
+    null;
+
+  const images = [...(image ? [image] : []), ...screenshots].filter(
+    (v, i, a) => Boolean(v) && a.indexOf(v) === i
+  );
+
+  const title = steam?.title || csList[0]?.title || wiki?.title || q || null;
+  const description = steam?.description || wiki?.description || null;
+  const rating = steam?.metacritic ? Number((steam.metacritic / 20).toFixed(2)) : null;
+
+  if (!title && !image && screenshots.length === 0) {
     return {
       ok: false,
       query: q,
-      error: res.error || `Upstream search failed (HTTP ${res.status || 502})`,
-      results: [],
+      error: "Game information not found",
     };
   }
 
-  const results = res.data.results.map(normalizeSearchGame);
+  const dlPack = buildDownloads({
+    steam,
+    csItem: csList[0] || null,
+    wiki,
+    customDlUrl,
+    title,
+  });
 
   return {
     ok: true,
     query: q,
-    page: safePage,
-    count: res.data.count ?? results.length,
-    totalReturned: results.length,
-    results,
-  };
-}
-
-async function getGameFullInfo({ query = "", id = "", slug = "" }) {
-  let targetId = id ? String(id).trim() : "";
-  let targetSlug = slug ? String(slug).trim() : "";
-  let fallbackSearchItem = null;
-
-  if (!targetId && !targetSlug && query) {
-    const search = await searchGames(query, 1, 5);
-    if (!search.ok || search.results.length === 0) {
-      return {
-        ok: false,
-        query,
-        error: search.error || "Game not found",
-      };
-    }
-    fallbackSearchItem = search.results[0];
-    targetId = fallbackSearchItem.id ? String(fallbackSearchItem.id) : "";
-    targetSlug = fallbackSearchItem.slug || "";
-  }
-
-  const gameKey = targetId || targetSlug;
-  if (!gameKey) {
-    return { ok: false, error: "Provide 'q', 'id', or 'slug'" };
-  }
-
-  const detailUrl = `https://api.rawg.io/api/games/${encodeURIComponent(gameKey)}`;
-  const ssUrl = `https://api.rawg.io/api/games/${encodeURIComponent(
-    gameKey
-  )}/screenshots?page_size=20`;
-
-  const [detailRes, ssRes] = await Promise.all([
-    fetchJson(detailUrl, 8000),
-    fetchJson(ssUrl, 8000),
-  ]);
-
-  const d = detailRes.ok ? detailRes.data || {} : {};
-  const apiScreenshots =
-    ssRes.ok && Array.isArray(ssRes.data?.results)
-      ? ssRes.data.results.map((s) => s.image).filter(Boolean)
-      : [];
-
-  const screenshots =
-    apiScreenshots.length > 0
-      ? apiScreenshots
-      : fallbackSearchItem?.screenshots || [];
-
-  const image =
-    d.background_image ||
-    d.background_image_additional ||
-    screenshots[0] ||
-    fallbackSearchItem?.image ||
-    null;
-
-  const images = [
-    ...(image ? [image] : []),
-    ...(d.background_image_additional ? [d.background_image_additional] : []),
-    ...screenshots,
-  ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
-
-  return {
-    ok: Boolean(d.name || fallbackSearchItem?.title),
-    id: d.id || fallbackSearchItem?.id || null,
-    slug: d.slug || fallbackSearchItem?.slug || null,
-    title: d.name || fallbackSearchItem?.title || null,
-    originalName: d.name_original || null,
-    released: d.released || fallbackSearchItem?.released || null,
-    tba: Boolean(d.tba),
-    rating: d.rating ?? fallbackSearchItem?.rating ?? null,
-    ratingTop: d.rating_top ?? 5,
-    ratingsCount: d.ratings_count ?? fallbackSearchItem?.ratingsCount ?? 0,
-    metacritic: d.metacritic ?? fallbackSearchItem?.metacritic ?? null,
-    playtime: d.playtime ?? fallbackSearchItem?.playtime ?? 0,
-    website: d.website || null,
-    description: d.description_raw || d.description || null,
+    id: csList[0]?.id || null,
+    steamAppId: appId || null,
+    title,
+    released: steam?.released || null,
+    rating,
+    ratingScale: "0-5 (from Metacritic when available)",
+    metacritic: steam?.metacritic ?? null,
+    isFree: steam?.isFree ?? null,
+    cheapestPrice: csList[0]?.cheapestPrice || null,
+    website: steam?.website || steam?.steamUrl || wiki?.wikiUrl || null,
+    dl: dlPack.dl,
+    download: dlPack.download,
+    downloadUrl: dlPack.downloadUrl,
+    dlLinks: dlPack.dlLinks,
+    downloads: dlPack.downloads,
+    description,
+    about: steam?.about || null,
     image,
-    additionalImage: d.background_image_additional || null,
     images,
     screenshots,
     ss: screenshots,
     totalScreenshots: screenshots.length,
-    platforms: Array.isArray(d.platforms)
-      ? d.platforms.map((p) => p?.platform?.name).filter(Boolean)
-      : fallbackSearchItem?.platforms || [],
-    genres: Array.isArray(d.genres)
-      ? d.genres.map((g) => g?.name).filter(Boolean)
-      : fallbackSearchItem?.genres || [],
-    developers: Array.isArray(d.developers)
-      ? d.developers.map((dev) => dev?.name).filter(Boolean)
-      : [],
-    publishers: Array.isArray(d.publishers)
-      ? d.publishers.map((pub) => pub?.name).filter(Boolean)
-      : [],
-    tags: Array.isArray(d.tags)
-      ? d.tags.slice(0, 12).map((t) => t?.name).filter(Boolean)
-      : [],
+    trailers: steam?.trailers || [],
+    platforms: steam?.platforms || [],
+    genres: steam?.genres || [],
+    categories: steam?.categories || [],
+    developers: steam?.developers || [],
+    publishers: steam?.publishers || [],
   };
 }
 
@@ -226,16 +412,23 @@ export default {
     }
 
     try {
+      const customDlUrl = (
+        url.searchParams.get("dl") ||
+        url.searchParams.get("dlUrl") ||
+        url.searchParams.get("download") ||
+        ""
+      ).trim();
+
       if (route === "/" || route === "/health") {
         return jsonRes(
           {
             ok: true,
             status: "ready",
             endpoints: [
-              "/search?q=<game_name>&page=1&limit=10",
+              "/search?q=<game_name>&limit=10",
               "/game?q=<game_name>",
-              "/game?id=<game_id>",
-              "/game?slug=<game_slug>",
+              "/game?steamAppId=<id>",
+              "/dl?q=<game_name>",
               "/screenshots?q=<game_name>",
             ],
           },
@@ -246,29 +439,31 @@ export default {
 
       if (route === "/search") {
         const q = (url.searchParams.get("q") || "").trim();
-        const page = url.searchParams.get("page") || "1";
-        const limit = url.searchParams.get("limit") || url.searchParams.get("page_size") || "10";
+        const limit = url.searchParams.get("limit") || "10";
         if (!q) {
           return jsonRes({ ok: false, error: "Query parameter 'q' is required" }, 400, "BYPASS");
         }
-        const data = await searchGames(q, page, limit);
-        const resp = jsonRes(data, data.ok ? 200 : 502, "MISS");
+        const data = await searchGames(q, limit, customDlUrl);
+        const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
-      if (route === "/game" || route === "/info") {
+      if (route === "/game" || route === "/info" || route === "/dl" || route === "/download") {
         const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
-        const id = (url.searchParams.get("id") || "").trim();
-        const slug = (url.searchParams.get("slug") || "").trim();
-        if (!q && !id && !slug) {
+        const steamAppId = (
+          url.searchParams.get("steamAppId") ||
+          url.searchParams.get("appid") ||
+          ""
+        ).trim();
+        if (!q && !steamAppId) {
           return jsonRes(
-            { ok: false, error: "Query parameter 'q', 'id', or 'slug' is required" },
+            { ok: false, error: "Query parameter 'q' or 'steamAppId' is required" },
             400,
             "BYPASS"
           );
         }
-        const data = await getGameFullInfo({ q, id, slug });
+        const data = await getGameFullInfo({ query: q, steamAppId, customDlUrl });
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
@@ -276,26 +471,31 @@ export default {
 
       if (route === "/screenshots" || route === "/ss") {
         const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
-        const id = (url.searchParams.get("id") || "").trim();
-        const slug = (url.searchParams.get("slug") || "").trim();
-        if (!q && !id && !slug) {
+        const steamAppId = (
+          url.searchParams.get("steamAppId") ||
+          url.searchParams.get("appid") ||
+          ""
+        ).trim();
+        if (!q && !steamAppId) {
           return jsonRes(
-            { ok: false, error: "Query parameter 'q', 'id', or 'slug' is required" },
+            { ok: false, error: "Query parameter 'q' or 'steamAppId' is required" },
             400,
             "BYPASS"
           );
         }
-        const info = await getGameFullInfo({ q, id, slug });
+        const info = await getGameFullInfo({ query: q, steamAppId, customDlUrl });
         if (!info.ok) {
           return jsonRes(info, 404, "MISS");
         }
         const payload = {
           ok: true,
-          id: info.id,
-          slug: info.slug,
           title: info.title,
           rating: info.rating,
+          metacritic: info.metacritic,
           image: info.image,
+          dl: info.dl,
+          download: info.download,
+          downloads: info.downloads,
           totalScreenshots: info.totalScreenshots,
           screenshots: info.screenshots,
           ss: info.ss,
