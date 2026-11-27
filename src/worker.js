@@ -68,6 +68,31 @@ function stripTags(html = "") {
     .trim();
 }
 
+function formatSlugTitle(slug = "") {
+  return decodeURIComponent(slug || "")
+    .replace(/\.html$/i, "")
+    .replace(/^\d+[-_]+/, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanGameTitle(rawTitle = "", slug = "") {
+  const slugClean = formatSlugTitle(slug);
+  let t = stripTags(rawTitle)
+    .replace(/^\d+\s+/, "")
+    .replace(/^Download\s+/i, "")
+    .replace(/\s+APK\s+for\s+android.*$/i, "")
+    .replace(/\s*\|\s*AN1.*$/i, "")
+    .replace(/\s*-\s*AN1.*$/i, "")
+    .trim();
+
+  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
+    return slugClean;
+  }
+  return t;
+}
+
 function isAn1Url(raw = "") {
   try {
     const u = new URL(String(raw || "").trim(), AN1_ORIGIN);
@@ -105,27 +130,8 @@ function isGameArticleUrl(pageUrl = "") {
   return true;
 }
 
-function formatSlugTitle(slug = "") {
-  return decodeURIComponent(slug || "")
-    .replace(/\.html$/i, "")
-    .replace(/^\d+[-_]+/, "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function cleanGameTitle(rawTitle = "", slug = "") {
-  const slugClean = formatSlugTitle(slug);
-  let t = stripTags(rawTitle)
-    .replace(/^\d+\s+/, "")
-    .replace(/\s*\|\s*AN1.*$/i, "")
-    .replace(/\s*-\s*AN1.*$/i, "")
-    .trim();
-
-  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
-    return slugClean;
-  }
-  return t;
+function isImageOrScreenshotUrl(u = "") {
+  return /\/uploads\/(?:posts|screenshots)\//i.test(u) || /\.(?:jpg|jpeg|png|webp|gif)(?:$|\?)/i.test(u);
 }
 
 function isChallengeHtml(html = "") {
@@ -204,9 +210,11 @@ function parseAn1Games(html = "", limit = 20) {
     const slug = pageUrl.split("/").pop().replace(/\.html$/i, "");
     const matchIndex = m.index ?? 0;
 
-    // Look slightly before and after <a> tag to catch nearby card image/title when outside <a>
     const windowBefore = html.slice(Math.max(0, matchIndex - 500), matchIndex);
-    const windowAfter = html.slice(matchIndex + fullMatch.length, matchIndex + fullMatch.length + 500);
+    const windowAfter = html.slice(
+      matchIndex + fullMatch.length,
+      matchIndex + fullMatch.length + 500
+    );
 
     const image =
       extractImageFromSnippet(innerHtml) ||
@@ -219,7 +227,9 @@ function parseAn1Games(html = "", limit = 20) {
     );
     const headingMatch =
       innerHtml.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i) ||
-      innerHtml.match(/class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i) ||
+      innerHtml.match(
+        /class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i
+      ) ||
       windowAfter.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i);
 
     const candidateRawTitle = headingMatch?.[1] || altMatch?.[1] || "";
@@ -480,6 +490,7 @@ async function scrapeAn1Dl(query = "", gameUrl = "") {
     const href = toAn1Url(m[1]);
     const label = stripTags(m[2]) || "AN1 Download";
     if (!href || seenUrls.has(href) || href === AN1_ORIGIN || href === `${AN1_ORIGIN}/`) continue;
+    if (isImageOrScreenshotUrl(href)) continue;
 
     if (/\/download|\/dl\b|\.(?:apk|xapk|zip|obb)(?:$|\?)|download/i.test(href + " " + label)) {
       seenUrls.add(href);
