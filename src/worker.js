@@ -68,25 +68,6 @@ function stripTags(html = "") {
     .trim();
 }
 
-function cleanGameTitle(rawTitle = "", slug = "") {
-  let t = stripTags(rawTitle)
-    .replace(/^\d+\s+/, "")
-    .replace(/\s*\|\s*AN1.*$/i, "")
-    .replace(/\s*-\s*AN1.*$/i, "")
-    .trim();
-
-  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
-    t = decodeURIComponent(slug || "")
-      .replace(/\.html$/i, "")
-      .replace(/^\d+[-_]+/, "")
-      .replace(/[-_]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  return t;
-}
-
 function isAn1Url(raw = "") {
   try {
     const u = new URL(String(raw || "").trim(), AN1_ORIGIN);
@@ -122,6 +103,29 @@ function isGameArticleUrl(pageUrl = "") {
   const slug = u.pathname.split("/").pop().replace(/\.html$/i, "").toLowerCase();
   if (!slug || IGNORED_SLUGS.has(slug)) return false;
   return true;
+}
+
+function formatSlugTitle(slug = "") {
+  return decodeURIComponent(slug || "")
+    .replace(/\.html$/i, "")
+    .replace(/^\d+[-_]+/, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanGameTitle(rawTitle = "", slug = "") {
+  const slugClean = formatSlugTitle(slug);
+  let t = stripTags(rawTitle)
+    .replace(/^\d+\s+/, "")
+    .replace(/\s*\|\s*AN1.*$/i, "")
+    .replace(/\s*-\s*AN1.*$/i, "")
+    .trim();
+
+  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
+    return slugClean;
+  }
+  return t;
 }
 
 function isChallengeHtml(html = "") {
@@ -178,28 +182,48 @@ async function fetchAn1Html(targetUrl, timeoutMs = 8000) {
   }
 }
 
+function extractImageFromSnippet(snippet = "") {
+  const m =
+    snippet.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/i) ||
+    snippet.match(/data-original=["']([^"']+)["']/i);
+  if (!m?.[1]) return null;
+  const u = toAn1Url(m[1]);
+  if (!u || /logo|icon|favicon|sprite/i.test(u)) return null;
+  return u;
+}
+
 function parseAn1Games(html = "", limit = 20) {
   const byUrl = new Map();
 
-  // First collect image URLs appearing near game links or on page
   for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']*\.html)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const fullMatch = m[0] || "";
     const pageUrl = toAn1Url(m[1]);
-    const block = m[2] || "";
+    const innerHtml = m[2] || "";
     if (!isGameArticleUrl(pageUrl)) continue;
 
     const slug = pageUrl.split("/").pop().replace(/\.html$/i, "");
-    const imgMatch =
-      block.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/i) ||
-      block.match(/data-original=["']([^"']+)["']/i);
-    const img = imgMatch ? toAn1Url(imgMatch[1]) : null;
+    const matchIndex = m.index ?? 0;
 
-    const altMatch = block.match(/<img\b[^>]*\balt=["']([^"']+)["'][^>]*>/i);
+    // Look slightly before and after <a> tag to catch nearby card image/title when outside <a>
+    const windowBefore = html.slice(Math.max(0, matchIndex - 500), matchIndex);
+    const windowAfter = html.slice(matchIndex + fullMatch.length, matchIndex + fullMatch.length + 500);
+
+    const image =
+      extractImageFromSnippet(innerHtml) ||
+      extractImageFromSnippet(windowBefore) ||
+      extractImageFromSnippet(windowAfter) ||
+      null;
+
+    const altMatch = (innerHtml + " " + windowBefore + " " + windowAfter).match(
+      /<img\b[^>]*\balt=["']([^"']+)["'][^>]*>/i
+    );
     const headingMatch =
-      block.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i) ||
-      block.match(/class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+      innerHtml.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i) ||
+      innerHtml.match(/class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i) ||
+      windowAfter.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i);
 
-    const rawCandidateTitle = headingMatch?.[1] || altMatch?.[1] || "";
-    const title = cleanGameTitle(rawCandidateTitle, slug);
+    const candidateRawTitle = headingMatch?.[1] || altMatch?.[1] || "";
+    const title = cleanGameTitle(candidateRawTitle, slug);
     if (!title || title.length < 2) continue;
 
     const existing = byUrl.get(pageUrl);
@@ -208,17 +232,14 @@ function parseAn1Games(html = "", limit = 20) {
         id: slug,
         source: "an1.com",
         title,
-        image: img,
+        image,
         url: pageUrl,
       });
     } else {
-      if (!existing.image && img) existing.image = img;
-      if (
-        existing.title.toLowerCase() ===
-          slug.replace(/^\d+[-_]+/, "").replace(/[-_]+/g, " ").toLowerCase() &&
-        rawCandidateTitle
-      ) {
-        existing.title = cleanGameTitle(rawCandidateTitle, slug);
+      if (!existing.image && image) existing.image = image;
+      const isCurrentlySlug = existing.title.toLowerCase() === formatSlugTitle(slug).toLowerCase();
+      if (isCurrentlySlug && title.toLowerCase() !== formatSlugTitle(slug).toLowerCase()) {
+        existing.title = title;
       }
     }
   }
@@ -289,7 +310,6 @@ async function scrapeAn1Search(query, limit = 20) {
     }
   }
 
-  // Fallback filter from homepage games when search form/path doesn't return direct results
   const matchedFromHome = homeGames.filter(
     (g) =>
       g.title.toLowerCase().includes(qLower) ||
@@ -494,11 +514,12 @@ export default {
 
     const url = new URL(req.url);
     const route = url.pathname.replace(/\/+$/, "") || "/";
+    const bypassCache = url.searchParams.has("nocache") || url.searchParams.has("fresh");
 
     const cache = caches.default;
     const cacheKey = new Request(url.toString(), { method: "GET" });
 
-    if (req.method === "GET") {
+    if (req.method === "GET" && !bypassCache) {
       const cached = await cache.match(cacheKey);
       if (cached) {
         const headers = new Headers(cached.headers);
@@ -533,7 +554,7 @@ export default {
         const limit = url.searchParams.get("limit") || "20";
         const data = await scrapeAn1Search(q, limit);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
@@ -551,7 +572,7 @@ export default {
         }
         const data = await scrapeAn1Info(q, gameUrl);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
@@ -569,7 +590,7 @@ export default {
         }
         const data = await scrapeAn1Dl(q, gameUrl);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
