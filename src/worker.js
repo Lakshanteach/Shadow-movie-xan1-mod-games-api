@@ -1,4 +1,4 @@
-// Zero-key Game Info, Cover Image, Rating, Screenshots (ss) & Download (dl) Worker
+// Shadow Movie X Games API: /search, /info, /dl
 
 const CREATOR = "👨‍💻 SHADOW MOVIE X MAIN OWNER 👨‍💻";
 const CACHE_TTL_SEC = 900;
@@ -43,7 +43,7 @@ async function fetchJson(url, timeoutMs = 8000) {
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; ShadowGameAPI/2.1)",
+        "User-Agent": "Mozilla/5.0 (compatible; ShadowGamesAPI/2.0)",
         Accept: "application/json",
       },
       cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
@@ -56,6 +56,24 @@ async function fetchJson(url, timeoutMs = 8000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchCheapSharkList(query, limit = 10) {
+  const url = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
+    query
+  )}&limit=${limit}`;
+  const res = await fetchJson(url, 8000);
+  if (!res.ok || !Array.isArray(res.data)) return [];
+  return res.data.map((item) => ({
+    id: item.gameID || null,
+    steamAppId: item.steamAppID || null,
+    title: item.external || null,
+    cheapestPrice: item.cheapest || null,
+    dealUrl: item.cheapestDealID
+      ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(item.cheapestDealID)}`
+      : null,
+    image: item.thumb || null,
+  }));
 }
 
 async function fetchSteamDetails(steamAppId) {
@@ -71,58 +89,17 @@ async function fetchSteamDetails(steamAppId) {
   const screenshots = Array.isArray(d.screenshots)
     ? d.screenshots.map((s) => s.path_full || s.path_thumbnail).filter(Boolean)
     : [];
-  const movies = Array.isArray(d.movies)
-    ? d.movies.map((m) => m.mp4?.max || m.mp4?.["480"] || m.webm?.max).filter(Boolean)
-    : [];
 
   return {
     title: d.name || null,
     description:
       d.short_description ||
       (d.detailed_description ? d.detailed_description.replace(/<[^>]+>/g, " ").trim() : null),
-    about: d.about_the_game ? d.about_the_game.replace(/<[^>]+>/g, " ").trim() : null,
-    released: d.release_date?.date || null,
-    isFree: Boolean(d.is_free),
     image: d.header_image || d.capsule_imagev5 || screenshots[0] || null,
     screenshots,
-    ss: screenshots,
-    trailers: movies,
-    developers: Array.isArray(d.developers) ? d.developers : [],
-    publishers: Array.isArray(d.publishers) ? d.publishers : [],
-    genres: Array.isArray(d.genres) ? d.genres.map((g) => g.description).filter(Boolean) : [],
-    categories: Array.isArray(d.categories)
-      ? d.categories.map((c) => c.description).filter(Boolean)
-      : [],
-    platforms: [
-      ...(d.platforms?.windows ? ["PC (Windows)"] : []),
-      ...(d.platforms?.mac ? ["macOS"] : []),
-      ...(d.platforms?.linux ? ["Linux"] : []),
-    ],
-    metacritic: d.metacritic?.score ?? null,
-    website: d.website || null,
     steamUrl: `https://store.steampowered.com/app/${steamAppId}/`,
+    website: d.website || null,
   };
-}
-
-async function fetchCheapSharkList(query, limit = 10) {
-  const url = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
-    query
-  )}&limit=${limit}`;
-  const res = await fetchJson(url, 8000);
-  if (!res.ok || !Array.isArray(res.data)) return [];
-  return res.data.map((item) => ({
-    id: item.gameID || null,
-    steamAppId: item.steamAppID || null,
-    title: item.external || null,
-    cheapestPrice: item.cheapest || null,
-    cheapestDealId: item.cheapestDealID || null,
-    image: item.thumb || null,
-    screenshots: item.thumb ? [item.thumb] : [],
-    ss: item.thumb ? [item.thumb] : [],
-    dealUrl: item.cheapestDealID
-      ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(item.cheapestDealID)}`
-      : null,
-  }));
 }
 
 async function fetchWikipediaGameInfo(query) {
@@ -165,145 +142,43 @@ async function fetchWikipediaGameInfo(query) {
     description: sumRes.data?.extract || null,
     image: mainImg,
     screenshots: mediaImages,
-    ss: mediaImages,
     wikiUrl: sumRes.data?.content_urls?.desktop?.page || null,
   };
 }
 
-function buildDownloads({ steam, csItem, wiki, customDlUrl, title }) {
-  const downloads = [];
-
-  if (customDlUrl && isSafeHttpUrl(customDlUrl)) {
-    downloads.push({
-      label: "Direct / Custom Download",
-      type: "direct",
-      url: customDlUrl.trim(),
-    });
-  }
-
-  if (steam?.steamUrl && isSafeHttpUrl(steam.steamUrl)) {
-    downloads.push({
-      label: "Steam Store",
-      type: "store",
-      url: steam.steamUrl,
-    });
-  }
-
-  if (csItem?.dealUrl && isSafeHttpUrl(csItem.dealUrl)) {
-    downloads.push({
-      label: "Store Deal / Link",
-      type: "deal",
-      url: csItem.dealUrl,
-    });
-  }
-
-  if (steam?.website && isSafeHttpUrl(steam.website)) {
-    downloads.push({
-      label: "Official Website",
-      type: "official",
-      url: steam.website,
-    });
-  }
-
-  const queryText = encodeURIComponent(`${title || ""} download`.trim());
-  downloads.push({
-    label: "Web Search Download",
-    type: "search",
-    url: `https://www.google.com/search?q=${queryText}`,
-  });
-
-  const primaryDl = downloads[0]?.url || null;
-  const dlLinks = downloads.map((d) => d.url);
-
-  return {
-    dl: primaryDl,
-    download: primaryDl,
-    downloadUrl: primaryDl,
-    dlLinks,
-    downloads,
-  };
-}
-
-async function searchGames(query, limit = 10, customDlUrl = "") {
+// 1. /search -> Game search
+async function handleSearch(query, limit = 10) {
   const q = String(query || "").trim();
   const safeLimit = Math.min(20, Math.max(1, parseInt(limit, 10) || 10));
 
-  const [csList, wiki] = await Promise.all([
-    fetchCheapSharkList(q, safeLimit),
-    fetchWikipediaGameInfo(q),
-  ]);
-
-  const results = csList.map((g, idx) => {
+  const csList = await fetchCheapSharkList(q, safeLimit);
+  const results = csList.map((g) => {
     const steamImg = g.steamAppId
       ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${g.steamAppId}/header.jpg`
       : null;
-    const bestImg = steamImg || g.image || (idx === 0 ? wiki?.image : null) || null;
-    const ss = [
-      ...(steamImg ? [steamImg] : []),
-      ...(g.image ? [g.image] : []),
-      ...(idx === 0 && Array.isArray(wiki?.screenshots) ? wiki.screenshots : []),
-    ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
-
-    const dlPack = buildDownloads({
-      steam: g.steamAppId
-        ? { steamUrl: `https://store.steampowered.com/app/${g.steamAppId}/` }
-        : null,
-      csItem: g,
-      wiki: idx === 0 ? wiki : null,
-      customDlUrl: idx === 0 ? customDlUrl : "",
-      title: g.title || q,
-    });
-
     return {
       id: g.id,
       steamAppId: g.steamAppId,
       title: g.title,
+      image: steamImg || g.image || null,
       cheapestPrice: g.cheapestPrice,
-      image: bestImg,
-      screenshots: ss,
-      ss,
-      dl: dlPack.dl,
-      download: dlPack.download,
-      downloadUrl: dlPack.downloadUrl,
-      downloads: dlPack.downloads,
     };
   });
 
-  if (results.length === 0 && wiki?.title) {
-    const dlPack = buildDownloads({
-      steam: null,
-      csItem: null,
-      wiki,
-      customDlUrl,
-      title: wiki.title,
-    });
-    results.push({
-      id: null,
-      steamAppId: null,
-      title: wiki.title,
-      cheapestPrice: null,
-      image: wiki.image,
-      screenshots: wiki.screenshots || [],
-      ss: wiki.ss || [],
-      dl: dlPack.dl,
-      download: dlPack.download,
-      downloadUrl: dlPack.downloadUrl,
-      downloads: dlPack.downloads,
-    });
-  }
-
   return {
     ok: results.length > 0,
+    endpoint: "/search",
     query: q,
-    totalReturned: results.length,
+    total: results.length,
     results,
     ...(results.length === 0 ? { error: `No games found for "${q}"` } : {}),
   };
 }
 
-async function getGameFullInfo({ query = "", steamAppId = "", customDlUrl = "" }) {
+// 2. /info -> Description + Cover Image + Screenshots (ss)
+async function handleInfo(query, steamAppId = "") {
   const q = String(query || "").trim();
-  let appId = steamAppId ? String(steamAppId).trim() : "";
+  let appId = String(steamAppId || "").trim();
 
   const [csList, wiki] = await Promise.all([
     q ? fetchCheapSharkList(q, 5) : Promise.resolve([]),
@@ -311,13 +186,13 @@ async function getGameFullInfo({ query = "", steamAppId = "", customDlUrl = "" }
   ]);
 
   if (!appId && csList.length > 0) {
-    const withSteam = csList.find((x) => x.steamAppId);
-    if (withSteam) appId = String(withSteam.steamAppId);
+    const foundSteam = csList.find((x) => x.steamAppId);
+    if (foundSteam) appId = String(foundSteam.steamAppId);
   }
 
   const steam = appId ? await fetchSteamDetails(appId) : null;
 
-  const screenshots = [
+  const ss = [
     ...(Array.isArray(steam?.screenshots) ? steam.screenshots : []),
     ...(Array.isArray(wiki?.screenshots) ? wiki.screenshots : []),
     ...(csList[0]?.image ? [csList[0].image] : []),
@@ -332,61 +207,90 @@ async function getGameFullInfo({ query = "", steamAppId = "", customDlUrl = "" }
     csList[0]?.image ||
     null;
 
-  const images = [...(image ? [image] : []), ...screenshots].filter(
-    (v, i, a) => Boolean(v) && a.indexOf(v) === i
-  );
-
   const title = steam?.title || csList[0]?.title || wiki?.title || q || null;
   const description = steam?.description || wiki?.description || null;
-  const rating = steam?.metacritic ? Number((steam.metacritic / 20).toFixed(2)) : null;
 
-  if (!title && !image && screenshots.length === 0) {
+  if (!title && !description && !image && ss.length === 0) {
     return {
       ok: false,
+      endpoint: "/info",
       query: q,
-      error: "Game information not found",
+      error: "Game info not found",
     };
   }
 
-  const dlPack = buildDownloads({
-    steam,
-    csItem: csList[0] || null,
-    wiki,
-    customDlUrl,
-    title,
-  });
-
   return {
     ok: true,
+    endpoint: "/info",
     query: q,
-    id: csList[0]?.id || null,
-    steamAppId: appId || null,
     title,
-    released: steam?.released || null,
-    rating,
-    ratingScale: "0-5 (from Metacritic when available)",
-    metacritic: steam?.metacritic ?? null,
-    isFree: steam?.isFree ?? null,
-    cheapestPrice: csList[0]?.cheapestPrice || null,
-    website: steam?.website || steam?.steamUrl || wiki?.wikiUrl || null,
-    dl: dlPack.dl,
-    download: dlPack.download,
-    downloadUrl: dlPack.downloadUrl,
-    dlLinks: dlPack.dlLinks,
-    downloads: dlPack.downloads,
     description,
-    about: steam?.about || null,
     image,
-    images,
-    screenshots,
-    ss: screenshots,
-    totalScreenshots: screenshots.length,
-    trailers: steam?.trailers || [],
-    platforms: steam?.platforms || [],
-    genres: steam?.genres || [],
-    categories: steam?.categories || [],
-    developers: steam?.developers || [],
-    publishers: steam?.publishers || [],
+    screenshots: ss,
+    ss,
+    totalScreenshots: ss.length,
+  };
+}
+
+// 3. /dl -> Game download links
+async function handleDl(query, steamAppId = "", customDlUrl = "") {
+  const q = String(query || "").trim();
+  let appId = String(steamAppId || "").trim();
+
+  const csList = q ? await fetchCheapSharkList(q, 5) : [];
+  if (!appId && csList.length > 0) {
+    const foundSteam = csList.find((x) => x.steamAppId);
+    if (foundSteam) appId = String(foundSteam.steamAppId);
+  }
+
+  const steam = appId ? await fetchSteamDetails(appId) : null;
+  const title = steam?.title || csList[0]?.title || q || "Game";
+
+  const downloads = [];
+
+  if (customDlUrl && isSafeHttpUrl(customDlUrl)) {
+    downloads.push({
+      name: "Direct Download",
+      url: customDlUrl.trim(),
+    });
+  }
+
+  if (appId) {
+    downloads.push({
+      name: "Steam Store",
+      url: `https://store.steampowered.com/app/${appId}/`,
+    });
+  }
+
+  if (csList[0]?.dealUrl && isSafeHttpUrl(csList[0].dealUrl)) {
+    downloads.push({
+      name: "Store Link",
+      url: csList[0].dealUrl,
+    });
+  }
+
+  if (steam?.website && isSafeHttpUrl(steam.website)) {
+    downloads.push({
+      name: "Official Website",
+      url: steam.website,
+    });
+  }
+
+  downloads.push({
+    name: "Search Download",
+    url: `https://www.google.com/search?q=${encodeURIComponent(`${title} download`)}`,
+  });
+
+  const dl = downloads[0]?.url || null;
+
+  return {
+    ok: Boolean(dl),
+    endpoint: "/dl",
+    query: q,
+    title,
+    dl,
+    downloadUrl: dl,
+    downloads,
   };
 }
 
@@ -402,7 +306,7 @@ export default {
     const cache = caches.default;
     const cacheKey = new Request(url.toString(), { method: "GET" });
 
-    if (req.method === "GET" && route !== "/health") {
+    if (req.method === "GET") {
       const cached = await cache.match(cacheKey);
       if (cached) {
         const headers = new Headers(cached.headers);
@@ -412,50 +316,31 @@ export default {
     }
 
     try {
+      const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
+      const steamAppId = (
+        url.searchParams.get("steamAppId") ||
+        url.searchParams.get("appid") ||
+        ""
+      ).trim();
       const customDlUrl = (
         url.searchParams.get("dl") ||
-        url.searchParams.get("dlUrl") ||
+        url.searchParams.get("url") ||
         url.searchParams.get("download") ||
         ""
       ).trim();
 
-      if (route === "/" || route === "/health") {
-        return jsonRes(
-          {
-            ok: true,
-            status: "ready",
-            endpoints: [
-              "/search?q=<game_name>&limit=10",
-              "/game?q=<game_name>",
-              "/game?steamAppId=<id>",
-              "/dl?q=<game_name>",
-              "/screenshots?q=<game_name>",
-            ],
-          },
-          200,
-          "BYPASS"
-        );
-      }
-
       if (route === "/search") {
-        const q = (url.searchParams.get("q") || "").trim();
-        const limit = url.searchParams.get("limit") || "10";
         if (!q) {
           return jsonRes({ ok: false, error: "Query parameter 'q' is required" }, 400, "BYPASS");
         }
-        const data = await searchGames(q, limit, customDlUrl);
+        const limit = url.searchParams.get("limit") || "10";
+        const data = await handleSearch(q, limit);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
-      if (route === "/game" || route === "/info" || route === "/dl" || route === "/download") {
-        const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
-        const steamAppId = (
-          url.searchParams.get("steamAppId") ||
-          url.searchParams.get("appid") ||
-          ""
-        ).trim();
+      if (route === "/info") {
         if (!q && !steamAppId) {
           return jsonRes(
             { ok: false, error: "Query parameter 'q' or 'steamAppId' is required" },
@@ -463,49 +348,35 @@ export default {
             "BYPASS"
           );
         }
-        const data = await getGameFullInfo({ query: q, steamAppId, customDlUrl });
+        const data = await handleInfo(q, steamAppId);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
-      if (route === "/screenshots" || route === "/ss") {
-        const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
-        const steamAppId = (
-          url.searchParams.get("steamAppId") ||
-          url.searchParams.get("appid") ||
-          ""
-        ).trim();
-        if (!q && !steamAppId) {
+      if (route === "/dl") {
+        if (!q && !steamAppId && !customDlUrl) {
           return jsonRes(
-            { ok: false, error: "Query parameter 'q' or 'steamAppId' is required" },
+            { ok: false, error: "Query parameter 'q', 'steamAppId', or 'dl' is required" },
             400,
             "BYPASS"
           );
         }
-        const info = await getGameFullInfo({ query: q, steamAppId, customDlUrl });
-        if (!info.ok) {
-          return jsonRes(info, 404, "MISS");
-        }
-        const payload = {
-          ok: true,
-          title: info.title,
-          rating: info.rating,
-          metacritic: info.metacritic,
-          image: info.image,
-          dl: info.dl,
-          download: info.download,
-          downloads: info.downloads,
-          totalScreenshots: info.totalScreenshots,
-          screenshots: info.screenshots,
-          ss: info.ss,
-        };
-        const resp = jsonRes(payload, 200, "MISS");
-        if (ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+        const data = await handleDl(q, steamAppId, customDlUrl);
+        const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
+        if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
-      return jsonRes({ ok: false, error: "Endpoint not found" }, 404, "BYPASS");
+      return jsonRes(
+        {
+          ok: false,
+          error: "Use /search, /info, or /dl",
+          endpoints: ["/search?q=<game>", "/info?q=<game>", "/dl?q=<game>"],
+        },
+        404,
+        "BYPASS"
+      );
     } catch (err) {
       return jsonRes({ ok: false, error: err?.message || "Server error" }, 500, "BYPASS");
     }
