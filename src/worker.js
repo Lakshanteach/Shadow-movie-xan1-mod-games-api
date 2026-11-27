@@ -68,31 +68,6 @@ function stripTags(html = "") {
     .trim();
 }
 
-function formatSlugTitle(slug = "") {
-  return decodeURIComponent(slug || "")
-    .replace(/\.html$/i, "")
-    .replace(/^\d+[-_]+/, "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function cleanGameTitle(rawTitle = "", slug = "") {
-  const slugClean = formatSlugTitle(slug);
-  let t = stripTags(rawTitle)
-    .replace(/^\d+\s+/, "")
-    .replace(/^Download\s+/i, "")
-    .replace(/\s+APK\s+for\s+android.*$/i, "")
-    .replace(/\s*\|\s*AN1.*$/i, "")
-    .replace(/\s*-\s*AN1.*$/i, "")
-    .trim();
-
-  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
-    return slugClean;
-  }
-  return t;
-}
-
 function isAn1Url(raw = "") {
   try {
     const u = new URL(String(raw || "").trim(), AN1_ORIGIN);
@@ -127,11 +102,40 @@ function isGameArticleUrl(pageUrl = "") {
   }
   const slug = u.pathname.split("/").pop().replace(/\.html$/i, "").toLowerCase();
   if (!slug || IGNORED_SLUGS.has(slug)) return false;
+  if (/^(?:faq|dmca|privacy-policy|privacy|terms|contact|about)$/.test(slug)) return false;
   return true;
 }
 
+function formatSlugTitle(slug = "") {
+  return decodeURIComponent(slug || "")
+    .replace(/\.html$/i, "")
+    .replace(/^\d+[-_]+/, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanGameTitle(rawTitle = "", slug = "") {
+  const slugClean = formatSlugTitle(slug);
+  let t = stripTags(rawTitle)
+    .replace(/^\d+\s+/, "")
+    .replace(/^Download\s+/i, "")
+    .replace(/\s+APK\s+for\s+android.*$/i, "")
+    .replace(/\s*\|\s*AN1.*$/i, "")
+    .replace(/\s*-\s*AN1.*$/i, "")
+    .trim();
+
+  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
+    return slugClean;
+  }
+  return t;
+}
+
 function isImageOrScreenshotUrl(u = "") {
-  return /\/uploads\/(?:posts|screenshots)\//i.test(u) || /\.(?:jpg|jpeg|png|webp|gif)(?:$|\?)/i.test(u);
+  return (
+    /\/uploads\/(?:posts|screenshots)\//i.test(u) ||
+    /\.(?:jpg|jpeg|png|webp|gif)(?:$|\?)/i.test(u)
+  );
 }
 
 function isChallengeHtml(html = "") {
@@ -254,7 +258,7 @@ function parseAn1Games(html = "", limit = 20) {
     }
   }
 
-  return [...byUrl.values()].slice(0, limit);
+  return [...byUrl.values()].filter((g) => isGameArticleUrl(g.url)).slice(0, limit);
 }
 
 async function scrapeAn1Search(query, limit = 20) {
@@ -356,14 +360,17 @@ async function resolveAn1GamePage(query = "", gameUrl = "") {
   const q = String(query || "").trim();
   if (!q) return { ok: false, error: "Provide 'q', 'search', or an1.com game 'url'" };
 
-  const search = await scrapeAn1Search(q, 5);
-  if (search.ok && search.results.length > 0) {
-    return {
-      ok: true,
-      url: search.results[0].url,
-      titleHint: search.results[0].title,
-      imageHint: search.results[0].image || null,
-    };
+  const search = await scrapeAn1Search(q, 10);
+  if (search.ok && Array.isArray(search.results)) {
+    const validGame = search.results.find((r) => isGameArticleUrl(r?.url));
+    if (validGame) {
+      return {
+        ok: true,
+        url: validGame.url,
+        titleHint: validGame.title,
+        imageHint: validGame.image || null,
+      };
+    }
   }
 
   const slug = q
@@ -382,13 +389,13 @@ async function resolveAn1GamePage(query = "", gameUrl = "") {
 
 async function scrapeAn1Info(query = "", gameUrl = "") {
   const resolved = await resolveAn1GamePage(query, gameUrl);
-  if (!resolved.ok || !resolved.url) {
+  if (!resolved.ok || !resolved.url || !isGameArticleUrl(resolved.url)) {
     return {
       ok: false,
       source: AN1_ORIGIN,
       endpoint: "/info",
       query,
-      error: resolved.error,
+      error: resolved.error || "Valid game page not found on an1.com",
     };
   }
 
@@ -454,13 +461,13 @@ async function scrapeAn1Info(query = "", gameUrl = "") {
 
 async function scrapeAn1Dl(query = "", gameUrl = "") {
   const resolved = await resolveAn1GamePage(query, gameUrl);
-  if (!resolved.ok || !resolved.url) {
+  if (!resolved.ok || !resolved.url || !isGameArticleUrl(resolved.url)) {
     return {
       ok: false,
       source: AN1_ORIGIN,
       endpoint: "/dl",
       query,
-      error: resolved.error,
+      error: resolved.error || "Valid game page not found on an1.com",
     };
   }
 
@@ -492,7 +499,7 @@ async function scrapeAn1Dl(query = "", gameUrl = "") {
     if (!href || seenUrls.has(href) || href === AN1_ORIGIN || href === `${AN1_ORIGIN}/`) continue;
     if (isImageOrScreenshotUrl(href)) continue;
 
-    if (/\/download|\/dl\b|\.(?:apk|xapk|zip|obb)(?:$|\?)|download/i.test(href + " " + label)) {
+    if (/\/download|\/dl\b|file_\d+[^"']*\.html|\.(?:apk|xapk|zip|obb)(?:$|\?)|download/i.test(href + " " + label)) {
       seenUrls.add(href);
       downloads.push({ name: label, url: href });
       if (downloads.length >= 10) break;
