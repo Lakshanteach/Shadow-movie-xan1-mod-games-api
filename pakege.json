@@ -1,0 +1,13 @@
+{
+  "name": "shadow-game-info-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Worker Game Info, Cover Image, Rating & Screenshots API",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}
