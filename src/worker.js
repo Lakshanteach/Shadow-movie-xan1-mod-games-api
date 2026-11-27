@@ -1,7 +1,16 @@
-// Shadow Movie X Games API: /search, /info, /dl
+// Shadow Movie X Games API - https://an1.com/ ONLY (/search, /info, /dl)
 
 const CREATOR = "👨‍💻 SHADOW MOVIE X MAIN OWNER 👨‍💻";
+const AN1_ORIGIN = "https://an1.com";
 const CACHE_TTL_SEC = 900;
+
+const AN1_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  Referer: `${AN1_ORIGIN}/`,
+};
 
 function jsonRes(payload, status = 200, cacheStatus = "MISS") {
   return new Response(
@@ -27,204 +36,291 @@ function jsonRes(payload, status = 200, cacheStatus = "MISS") {
   );
 }
 
-function isSafeHttpUrl(raw = "") {
+function decodeHtml(str = "") {
+  return String(str || "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/\\u002F/gi, "/")
+    .replace(/\\\//g, "/");
+}
+
+function stripTags(html = "") {
+  return decodeHtml(String(html || ""))
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isAn1Url(raw = "") {
   try {
-    const u = new URL(String(raw || "").trim());
-    return u.protocol === "https:" || u.protocol === "http:";
+    const u = new URL(String(raw || "").trim(), AN1_ORIGIN);
+    const h = u.hostname.toLowerCase();
+    return (u.protocol === "https:" || u.protocol === "http:") && (h === "an1.com" || h.endsWith(".an1.com"));
   } catch (_) {
     return false;
   }
 }
 
-async function fetchJson(url, timeoutMs = 8000) {
+function toAn1Url(raw = "") {
+  if (!raw) return null;
+  const clean = decodeHtml(String(raw).trim());
+  if (clean.startsWith("//")) return `https:${clean}`;
+  try {
+    const full = new URL(clean, AN1_ORIGIN).toString();
+    return isAn1Url(full) ? full : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function isChallengeHtml(html = "") {
+  return /__cf_chl_|cf-browser-verification|just a moment\.\.\.|checking your browser before accessing/i.test(
+    html
+  );
+}
+
+async function fetchAn1Html(targetUrl, timeoutMs = 8000) {
+  const valid = toAn1Url(targetUrl);
+  if (!valid) return { ok: false, status: 400, html: "", blocked: false, error: "Invalid an1.com URL" };
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; ShadowGamesAPI/2.0)",
-        Accept: "application/json",
-      },
+    const res = await fetch(valid, {
+      headers: AN1_HEADERS,
+      redirect: "follow",
       cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
+      signal: ctrl.signal,
     });
-    if (!res.ok) return { ok: false, status: res.status, data: null };
-    const data = await res.json();
-    return { ok: true, status: res.status, data };
+    const html = await res.text();
+    if (!res.ok) {
+      return { ok: false, status: res.status, html: "", blocked: false, error: `an1.com HTTP ${res.status}` };
+    }
+    if (isChallengeHtml(html)) {
+      return {
+        ok: false,
+        status: 403,
+        html: "",
+        blocked: true,
+        error: "Blocked by Cloudflare challenge on an1.com",
+      };
+    }
+    return { ok: true, status: 200, html, blocked: false, url: valid };
   } catch (err) {
-    return { ok: false, status: 500, error: err?.message || "Fetch error", data: null };
+    return { ok: false, status: 500, html: "", blocked: false, error: err?.message || "Fetch error" };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function fetchCheapSharkList(query, limit = 10) {
-  const url = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
-    query
-  )}&limit=${limit}`;
-  const res = await fetchJson(url, 8000);
-  if (!res.ok || !Array.isArray(res.data)) return [];
-  return res.data.map((item) => ({
-    id: item.gameID || null,
-    steamAppId: item.steamAppID || null,
-    title: item.external || null,
-    cheapestPrice: item.cheapest || null,
-    dealUrl: item.cheapestDealID
-      ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(item.cheapestDealID)}`
-      : null,
-    image: item.thumb || null,
-  }));
+function parseAn1Games(html = "", limit = 20) {
+  const list = [];
+  const seen = new Set();
+
+  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']*\.html)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const pageUrl = toAn1Url(m[1]);
+    const block = m[2] || "";
+    if (!pageUrl) continue;
+    if (/\/(?:category|tag|page|contact|dmca|privacy|terms)\//i.test(pageUrl)) continue;
+
+    const imgMatch =
+      block.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/i) ||
+      block.match(/data-original=["']([^"']+)["']/i);
+    const image = imgMatch ? toAn1Url(imgMatch[1]) : null;
+
+    const altMatch = block.match(/<img\b[^>]*\balt=["']([^"']+)["'][^>]*>/i);
+    const headingMatch =
+      block.match(/<h[2-5][^>]*>([\s\S]*?)<\/h[2-5]>/i) ||
+      block.match(/class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+
+    const slugTitle = decodeURIComponent(
+      pageUrl.split("/").pop().replace(/\.html$/i, "").replace(/[-_]+/g, " ")
+    ).trim();
+
+    const title = stripTags(headingMatch?.[1] || altMatch?.[1] || slugTitle);
+    if (!title || title.length < 2) continue;
+
+    const key = `${title.toLowerCase()}|${pageUrl}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    list.push({
+      id: pageUrl.split("/").pop().replace(/\.html$/i, ""),
+      source: "an1.com",
+      title,
+      image,
+      url: pageUrl,
+    });
+
+    if (list.length >= limit) break;
+  }
+
+  return list;
 }
 
-async function fetchSteamDetails(steamAppId) {
-  if (!steamAppId) return null;
-  const url = `https://store.steampowered.com/api/appdetails?appids=${encodeURIComponent(
-    steamAppId
-  )}&l=english`;
-  const res = await fetchJson(url, 8000);
-  const entry = res.ok ? res.data?.[String(steamAppId)] : null;
-  if (!entry?.success || !entry?.data) return null;
-
-  const d = entry.data;
-  const screenshots = Array.isArray(d.screenshots)
-    ? d.screenshots.map((s) => s.path_full || s.path_thumbnail).filter(Boolean)
-    : [];
-
-  return {
-    title: d.name || null,
-    description:
-      d.short_description ||
-      (d.detailed_description ? d.detailed_description.replace(/<[^>]+>/g, " ").trim() : null),
-    image: d.header_image || d.capsule_imagev5 || screenshots[0] || null,
-    screenshots,
-    steamUrl: `https://store.steampowered.com/app/${steamAppId}/`,
-    website: d.website || null,
-  };
-}
-
-async function fetchWikipediaGameInfo(query) {
-  const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-    `${query} video game`
-  )}&format=json&origin=*`;
-  const sRes = await fetchJson(searchUrl, 7000);
-  const firstTitle = sRes.ok ? sRes.data?.query?.search?.[0]?.title : null;
-  if (!firstTitle) return null;
-
-  const summaryUrl = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
-    firstTitle
-  )}`;
-  const sumRes = await fetchJson(summaryUrl, 7000);
-  if (!sumRes.ok || !sumRes.data) return null;
-
-  const mediaUrl = `https://en.wikipedia.org/api/rest_v1/page/media-list/${encodeURIComponent(
-    firstTitle
-  )}`;
-  const mediaRes = await fetchJson(mediaUrl, 7000);
-
-  const mediaImages =
-    mediaRes.ok && Array.isArray(mediaRes.data?.items)
-      ? mediaRes.data.items
-          .filter((it) => it.type === "image")
-          .flatMap((it) => (Array.isArray(it.srcset) ? it.srcset.map((x) => x.src) : []))
-          .filter((src) => typeof src === "string" && isSafeHttpUrl(src))
-          .filter((v, i, a) => a.indexOf(v) === i)
-          .slice(0, 15)
-      : [];
-
-  const mainImg =
-    sumRes.data?.originalimage?.source ||
-    sumRes.data?.thumbnail?.source ||
-    mediaImages[0] ||
-    null;
-
-  return {
-    title: sumRes.data?.title || firstTitle,
-    description: sumRes.data?.extract || null,
-    image: mainImg,
-    screenshots: mediaImages,
-    wikiUrl: sumRes.data?.content_urls?.desktop?.page || null,
-  };
-}
-
-// 1. /search -> Game search
-async function handleSearch(query, limit = 10) {
+async function scrapeAn1Search(query, limit = 20) {
   const q = String(query || "").trim();
-  const safeLimit = Math.min(20, Math.max(1, parseInt(limit, 10) || 10));
+  const safeLimit = Math.min(30, Math.max(1, parseInt(limit, 10) || 20));
+  const isNew = ["new", "latest", "recent"].includes(q.toLowerCase());
 
-  const csList = await fetchCheapSharkList(q, safeLimit);
-  const results = csList.map((g) => {
-    const steamImg = g.steamAppId
-      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${g.steamAppId}/header.jpg`
-      : null;
+  if (isNew) {
+    const home = await fetchAn1Html(`${AN1_ORIGIN}/`, 8000);
+    if (!home.ok) {
+      return {
+        ok: false,
+        source: AN1_ORIGIN,
+        endpoint: "/search",
+        query: q,
+        error: home.error,
+        blocked: home.blocked,
+        results: [],
+      };
+    }
+
+    const results = parseAn1Games(home.html, safeLimit);
     return {
-      id: g.id,
-      steamAppId: g.steamAppId,
-      title: g.title,
-      image: steamImg || g.image || null,
-      cheapestPrice: g.cheapestPrice,
+      ok: results.length > 0,
+      source: AN1_ORIGIN,
+      endpoint: "/search",
+      query: q,
+      category: "new",
+      total: results.length,
+      results,
+      ...(results.length === 0 ? { error: "No games parsed from an1.com homepage" } : {}),
     };
-  });
+  }
+
+  const candidateSearchUrls = [
+    `${AN1_ORIGIN}/?do=search&subaction=search&q=${encodeURIComponent(q)}`,
+    `${AN1_ORIGIN}/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`,
+  ];
+
+  let lastError = `No games found on an1.com for "${q}"`;
+  let isBlocked = false;
+
+  for (const sUrl of candidateSearchUrls) {
+    const res = await fetchAn1Html(sUrl, 8000);
+    if (!res.ok) {
+      lastError = res.error || lastError;
+      if (res.blocked) isBlocked = true;
+      continue;
+    }
+
+    const results = parseAn1Games(res.html, safeLimit);
+    if (results.length > 0) {
+      return {
+        ok: true,
+        source: AN1_ORIGIN,
+        endpoint: "/search",
+        query: q,
+        total: results.length,
+        results,
+      };
+    }
+  }
 
   return {
-    ok: results.length > 0,
+    ok: false,
+    source: AN1_ORIGIN,
     endpoint: "/search",
     query: q,
-    total: results.length,
-    results,
-    ...(results.length === 0 ? { error: `No games found for "${q}"` } : {}),
+    total: 0,
+    results: [],
+    blocked: isBlocked,
+    error: lastError,
   };
 }
 
-// 2. /info -> Description + Cover Image + Screenshots (ss)
-async function handleInfo(query, steamAppId = "") {
+async function resolveAn1GamePage(query = "", gameUrl = "") {
+  if (gameUrl && isAn1Url(gameUrl)) {
+    return { ok: true, url: toAn1Url(gameUrl) };
+  }
   const q = String(query || "").trim();
-  let appId = String(steamAppId || "").trim();
+  if (!q) return { ok: false, error: "Provide 'q', 'search', or an1.com 'url'" };
 
-  const [csList, wiki] = await Promise.all([
-    q ? fetchCheapSharkList(q, 5) : Promise.resolve([]),
-    q ? fetchWikipediaGameInfo(q) : Promise.resolve(null),
-  ]);
-
-  if (!appId && csList.length > 0) {
-    const foundSteam = csList.find((x) => x.steamAppId);
-    if (foundSteam) appId = String(foundSteam.steamAppId);
+  const search = await scrapeAn1Search(q, 5);
+  if (search.ok && search.results.length > 0) {
+    return { ok: true, url: search.results[0].url, titleHint: search.results[0].title };
   }
 
-  const steam = appId ? await fetchSteamDetails(appId) : null;
+  const slug = q
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (slug) {
+    return { ok: true, url: `${AN1_ORIGIN}/${slug}.html`, guessedSlug: true };
+  }
 
-  const ss = [
-    ...(Array.isArray(steam?.screenshots) ? steam.screenshots : []),
-    ...(Array.isArray(wiki?.screenshots) ? wiki.screenshots : []),
-    ...(csList[0]?.image ? [csList[0].image] : []),
-  ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+  return { ok: false, error: search.error || "Game page not found on an1.com" };
+}
 
-  const image =
-    steam?.image ||
-    wiki?.image ||
-    (appId
-      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`
-      : null) ||
-    csList[0]?.image ||
-    null;
-
-  const title = steam?.title || csList[0]?.title || wiki?.title || q || null;
-  const description = steam?.description || wiki?.description || null;
-
-  if (!title && !description && !image && ss.length === 0) {
+async function scrapeAn1Info(query = "", gameUrl = "") {
+  const resolved = await resolveAn1GamePage(query, gameUrl);
+  if (!resolved.ok || !resolved.url) {
     return {
       ok: false,
+      source: AN1_ORIGIN,
       endpoint: "/info",
-      query: q,
-      error: "Game info not found",
+      query,
+      error: resolved.error,
     };
   }
 
+  const page = await fetchAn1Html(resolved.url, 8000);
+  if (!page.ok || !page.html) {
+    return {
+      ok: false,
+      source: AN1_ORIGIN,
+      endpoint: "/info",
+      query,
+      url: resolved.url,
+      blocked: page.blocked,
+      error: page.error,
+    };
+  }
+
+  const html = page.html;
+  const ogTitle = html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const title = stripTags(ogTitle?.[1] || h1?.[1] || resolved.titleHint || query);
+
+  const ogImage = html.match(/<meta\b[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i);
+  const image = ogImage ? toAn1Url(ogImage[1]) : null;
+
+  const ogDesc =
+    html.match(/<meta\b[^>]*property=["']og:description["'][^>]*content=["']([^"']+)["']/i) ||
+    html.match(/<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i);
+  const descBlock = html.match(
+    /<div\b[^>]*class=["'][^"']*(?:description|desc|box_text|app-desc|spoiler)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+  );
+  const description = stripTags(ogDesc?.[1] || descBlock?.[1] || "");
+
+  const ssSet = new Set();
+  for (const m of html.matchAll(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/gi)) {
+    const imgUrl = toAn1Url(m[1]);
+    if (!imgUrl) continue;
+    if (/logo|icon|avatar|flag|sprite|banner|favicon/i.test(imgUrl)) continue;
+    if (/\.(?:jpg|jpeg|png|webp)(?:$|\?)/i.test(imgUrl)) {
+      ssSet.add(imgUrl);
+      if (ssSet.size >= 20) break;
+    }
+  }
+
+  const ss = [...ssSet];
+
   return {
-    ok: true,
+    ok: Boolean(title || description || image || ss.length > 0),
+    source: AN1_ORIGIN,
     endpoint: "/info",
-    query: q,
-    title,
-    description,
+    query,
+    url: resolved.url,
+    title: title || null,
+    description: description || null,
     image,
     screenshots: ss,
     ss,
@@ -232,65 +328,66 @@ async function handleInfo(query, steamAppId = "") {
   };
 }
 
-// 3. /dl -> Game download links
-async function handleDl(query, steamAppId = "", customDlUrl = "") {
-  const q = String(query || "").trim();
-  let appId = String(steamAppId || "").trim();
-
-  const csList = q ? await fetchCheapSharkList(q, 5) : [];
-  if (!appId && csList.length > 0) {
-    const foundSteam = csList.find((x) => x.steamAppId);
-    if (foundSteam) appId = String(foundSteam.steamAppId);
+async function scrapeAn1Dl(query = "", gameUrl = "") {
+  const resolved = await resolveAn1GamePage(query, gameUrl);
+  if (!resolved.ok || !resolved.url) {
+    return {
+      ok: false,
+      source: AN1_ORIGIN,
+      endpoint: "/dl",
+      query,
+      error: resolved.error,
+    };
   }
 
-  const steam = appId ? await fetchSteamDetails(appId) : null;
-  const title = steam?.title || csList[0]?.title || q || "Game";
+  const page = await fetchAn1Html(resolved.url, 8000);
+  if (!page.ok || !page.html) {
+    return {
+      ok: false,
+      source: AN1_ORIGIN,
+      endpoint: "/dl",
+      query,
+      url: resolved.url,
+      blocked: page.blocked,
+      error: page.error,
+    };
+  }
+
+  const html = page.html;
+  const ogTitle = html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const title = stripTags(ogTitle?.[1] || h1?.[1] || query);
 
   const downloads = [];
+  const seenUrls = new Set();
 
-  if (customDlUrl && isSafeHttpUrl(customDlUrl)) {
-    downloads.push({
-      name: "Direct Download",
-      url: customDlUrl.trim(),
-    });
+  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const href = toAn1Url(m[1]);
+    const label = stripTags(m[2]) || "AN1 Download";
+    if (!href || seenUrls.has(href)) continue;
+
+    if (/\/download|\/dl\b|\.(?:apk|xapk|zip|obb)(?:$|\?)|download/i.test(href + " " + label)) {
+      seenUrls.add(href);
+      downloads.push({ name: label, url: href });
+      if (downloads.length >= 10) break;
+    }
   }
-
-  if (appId) {
-    downloads.push({
-      name: "Steam Store",
-      url: `https://store.steampowered.com/app/${appId}/`,
-    });
-  }
-
-  if (csList[0]?.dealUrl && isSafeHttpUrl(csList[0].dealUrl)) {
-    downloads.push({
-      name: "Store Link",
-      url: csList[0].dealUrl,
-    });
-  }
-
-  if (steam?.website && isSafeHttpUrl(steam.website)) {
-    downloads.push({
-      name: "Official Website",
-      url: steam.website,
-    });
-  }
-
-  downloads.push({
-    name: "Search Download",
-    url: `https://www.google.com/search?q=${encodeURIComponent(`${title} download`)}`,
-  });
 
   const dl = downloads[0]?.url || null;
 
   return {
     ok: Boolean(dl),
+    source: AN1_ORIGIN,
     endpoint: "/dl",
-    query: q,
-    title,
+    query,
+    gamePageUrl: resolved.url,
+    title: title || null,
     dl,
     downloadUrl: dl,
     downloads,
+    ...(downloads.length === 0
+      ? { error: "No download link found on an1.com page (may require dynamic button/JS)" }
+      : {}),
   };
 }
 
@@ -316,53 +413,58 @@ export default {
     }
 
     try {
-      const q = (url.searchParams.get("q") || url.searchParams.get("name") || "").trim();
-      const steamAppId = (
-        url.searchParams.get("steamAppId") ||
-        url.searchParams.get("appid") ||
+      const q = (
+        url.searchParams.get("q") ||
+        url.searchParams.get("search") ||
+        url.searchParams.get("name") ||
         ""
       ).trim();
-      const customDlUrl = (
-        url.searchParams.get("dl") ||
+
+      const gameUrl = (
         url.searchParams.get("url") ||
-        url.searchParams.get("download") ||
+        url.searchParams.get("page") ||
+        url.searchParams.get("dl") ||
         ""
       ).trim();
 
       if (route === "/search") {
         if (!q) {
-          return jsonRes({ ok: false, error: "Query parameter 'q' is required" }, 400, "BYPASS");
+          return jsonRes(
+            { ok: false, source: AN1_ORIGIN, error: "Query parameter 'q' or 'search' is required" },
+            400,
+            "BYPASS"
+          );
         }
-        const limit = url.searchParams.get("limit") || "10";
-        const data = await handleSearch(q, limit);
+        const limit = url.searchParams.get("limit") || "20";
+        const data = await scrapeAn1Search(q, limit);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
       if (route === "/info") {
-        if (!q && !steamAppId) {
+        if (!q && !gameUrl) {
           return jsonRes(
-            { ok: false, error: "Query parameter 'q' or 'steamAppId' is required" },
+            { ok: false, source: AN1_ORIGIN, error: "Query parameter 'q', 'search', or 'url' is required" },
             400,
             "BYPASS"
           );
         }
-        const data = await handleInfo(q, steamAppId);
+        const data = await scrapeAn1Info(q, gameUrl);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
       }
 
       if (route === "/dl") {
-        if (!q && !steamAppId && !customDlUrl) {
+        if (!q && !gameUrl) {
           return jsonRes(
-            { ok: false, error: "Query parameter 'q', 'steamAppId', or 'dl' is required" },
+            { ok: false, source: AN1_ORIGIN, error: "Query parameter 'q', 'search', or 'url' is required" },
             400,
             "BYPASS"
           );
         }
-        const data = await handleDl(q, steamAppId, customDlUrl);
+        const data = await scrapeAn1Dl(q, gameUrl);
         const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
         if (data.ok && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
         return resp;
@@ -371,14 +473,21 @@ export default {
       return jsonRes(
         {
           ok: false,
+          source: AN1_ORIGIN,
           error: "Use /search, /info, or /dl",
-          endpoints: ["/search?q=<game>", "/info?q=<game>", "/dl?q=<game>"],
+          endpoints: [
+            "/search?q=new",
+            "/search?search=new",
+            "/search?q=<keyword>",
+            "/info?q=<game>",
+            "/dl?q=<game>",
+          ],
         },
         404,
         "BYPASS"
       );
     } catch (err) {
-      return jsonRes({ ok: false, error: err?.message || "Server error" }, 500, "BYPASS");
+      return jsonRes({ ok: false, source: AN1_ORIGIN, error: err?.message || "Server error" }, 500, "BYPASS");
     }
   },
 };
