@@ -1,638 +1,368 @@
-// Shadow Movie X Games API - https://an1.com/ ONLY (/search, /info, /dl)
+const AN1_ORIGIN = "https://an1.com";
 
 const CREATOR = "👨‍💻 SHADOW MOVIE X MAIN OWNER 👨‍💻";
-const AN1_ORIGIN = "https://an1.com";
-const CACHE_TTL_SEC = 900;
 
-const AN1_HEADERS = {
+const IGNORED_SLUGS = new Set([
+  "faq.html",
+  "dmca.html",
+  "privacy-policy.html",
+  "terms-of-use.html",
+  "contact.html",
+  "about.html",
+  "rules.html",
+]);
+
+const DEFAULT_HEADERS = {
   "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  Accept:
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
   "Accept-Language": "en-US,en;q=0.9",
   Referer: `${AN1_ORIGIN}/`,
 };
 
-const IGNORED_SLUGS = new Set([
-  "faq",
-  "dmca",
-  "privacy-policy",
-  "privacy",
-  "terms",
-  "terms-of-use",
-  "contact",
-  "about",
-  "index",
-]);
-
-function jsonRes(payload, status = 200, cacheStatus = "MISS") {
-  return new Response(
-    JSON.stringify(
-      {
-        creator: CREATOR,
-        ...payload,
-      },
-      null,
-      2
-    ),
-    {
-      status,
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-        "Cache-Control": `public, max-age=${CACHE_TTL_SEC}`,
-        "X-Cache": cacheStatus,
-      },
-    }
-  );
-}
-
 function decodeHtml(str = "") {
   return String(str || "")
-    .replace(/&amp;/gi, "&")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) ? String.fromCharCode(n) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isFinite(n) ? String.fromCharCode(n) : _;
+    })
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&#039;|&apos;/gi, "'")
+    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
-    .replace(/\\u002F/gi, "/")
-    .replace(/\\\//g, "/");
+    .replace(/&nbsp;/gi, " ")
+    .trim();
 }
 
 function stripTags(html = "") {
-  return decodeHtml(String(html || ""))
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+  return decodeHtml(String(html || "").replace(/<[^>]*>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function isAn1Url(raw = "") {
+function toAbsUrl(href = "", base = AN1_ORIGIN) {
+  if (!href) return null;
   try {
-    const u = new URL(String(raw || "").trim(), AN1_ORIGIN);
-    const h = u.hostname.toLowerCase();
-    return (
-      (u.protocol === "https:" || u.protocol === "http:") &&
-      (h === "an1.com" || h.endsWith(".an1.com"))
-    );
-  } catch (_) {
-    return false;
-  }
-}
-
-function toAn1Url(raw = "") {
-  if (!raw) return null;
-  const clean = decodeHtml(String(raw).trim());
-  if (clean.startsWith("//")) return `https:${clean}`;
-  try {
-    const full = new URL(clean, AN1_ORIGIN).toString();
-    return isAn1Url(full) ? full : null;
+    const u = new URL(String(href).trim(), base);
+    if (!/^https?:$/i.test(u.protocol)) return null;
+    return u.toString();
   } catch (_) {
     return null;
   }
 }
 
-function isGameArticleUrl(pageUrl = "") {
-  if (!pageUrl || !isAn1Url(pageUrl)) return false;
-  const u = new URL(pageUrl);
-  if (!/\.html$/i.test(u.pathname)) return false;
-  if (/\/(?:category|tag|page|search|contact|dmca|privacy|terms|faq)\//i.test(u.pathname)) {
+function isGameArticleUrl(urlStr = "") {
+  try {
+    const u = new URL(urlStr);
+    if (!/(^|\.)an1\.com$/i.test(u.hostname)) return false;
+    const p = u.pathname.replace(/^\/+/, "");
+    if (!p || p.endsWith("/")) return false;
+    if (IGNORED_SLUGS.has(p.toLowerCase())) return false;
+    if (/^file_\d+[^/]*\.html$/i.test(p)) return false;
+    if (/^(?:uploads|assets|static|templates|engine|tags|category|page|search)\//i.test(p)) {
+      return false;
+    }
+    return /^\d+-[a-z0-9-]+\.html$/i.test(p) || /\.html$/i.test(p);
+  } catch (_) {
     return false;
   }
-  const slug = u.pathname.split("/").pop().replace(/\.html$/i, "").toLowerCase();
-  if (!slug || IGNORED_SLUGS.has(slug)) return false;
-  if (/^(?:faq|dmca|privacy-policy|privacy|terms|contact|about)$/.test(slug)) return false;
-  return true;
 }
 
-function formatSlugTitle(slug = "") {
-  return decodeURIComponent(slug || "")
-    .replace(/\.html$/i, "")
-    .replace(/^\d+[-_]+/, "")
-    .replace(/[-_]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function extractSizeLabel(text = "") {
+  const m = String(text || "").match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB))/i);
+  return m ? m[1].replace(/\s+/g, "") : null;
 }
 
-function cleanGameTitle(rawTitle = "", slug = "") {
-  const slugClean = formatSlugTitle(slug);
-  let t = stripTags(rawTitle)
-    .replace(/^\d+\s+/, "")
-    .replace(/^Download\s+/i, "")
-    .replace(/\s+APK\s+for\s+android.*$/i, "")
-    .replace(/\s*\|\s*AN1.*$/i, "")
-    .replace(/\s*-\s*AN1.*$/i, "")
-    .trim();
-
-  if (!t || t.toLowerCase() === slug.replace(/-/g, " ").toLowerCase()) {
-    return slugClean;
+async function fetchHtml(url) {
+  const res = await fetch(url, {
+    headers: DEFAULT_HEADERS,
+    redirect: "follow",
+  });
+  if (!res.ok) {
+    throw new Error(`Upstream HTTP ${res.status} for ${url}`);
   }
-  return t;
+  const html = await res.text();
+  return { html, finalUrl: res.url || url };
 }
 
-function isImageOrScreenshotUrl(u = "") {
-  return (
-    /\/uploads\/(?:posts|screenshots)\//i.test(u) ||
-    /\.(?:jpg|jpeg|png|webp|gif)(?:$|\?)/i.test(u)
-  );
-}
+function parseSearchResults(html, baseUrl = AN1_ORIGIN) {
+  const results = [];
+  const seen = new Set();
 
-function isChallengeHtml(html = "") {
-  return /__cf_chl_|cf-browser-verification|just a moment\.\.\.|checking your browser before accessing/i.test(
-    html
-  );
-}
+  const cardRegex = /<div[^>]*class="[^"]*(?:item|app|game|short|entry|box)[^"]*"[^>]*>([\s\S]*?)<\/div>/gi;
+  for (const m of html.matchAll(cardRegex)) {
+    const block = m[1] || "";
+    const hrefMatch = block.match(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+    if (!hrefMatch) continue;
+    const absUrl = toAbsUrl(hrefMatch[1], baseUrl);
+    if (!absUrl || !isGameArticleUrl(absUrl) || seen.has(absUrl)) continue;
 
-async function fetchAn1Html(targetUrl, timeoutMs = 8000) {
-  const valid = toAn1Url(targetUrl);
-  if (!valid) {
-    return { ok: false, status: 400, html: "", blocked: false, error: "Invalid an1.com URL" };
-  }
+    const titleAttr = block.match(/(?:title|alt)=["']([^"']{2,160})["']/i);
+    const titleText = stripTags(titleAttr?.[1] || hrefMatch[2] || "");
+    if (!titleText) continue;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(valid, {
-      headers: AN1_HEADERS,
-      redirect: "follow",
-      cf: { cacheTtl: CACHE_TTL_SEC, cacheEverything: true },
-      signal: ctrl.signal,
+    const imgMatch = block.match(/<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i);
+    const image = imgMatch ? toAbsUrl(imgMatch[1], baseUrl) : null;
+
+    seen.add(absUrl);
+    results.push({
+      title: titleText,
+      url: absUrl,
+      image,
     });
-    const html = await res.text();
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        html: "",
-        blocked: false,
-        error: `an1.com HTTP ${res.status}`,
-      };
-    }
-    if (isChallengeHtml(html)) {
-      return {
-        ok: false,
-        status: 403,
-        html: "",
-        blocked: true,
-        error: "Blocked by Cloudflare challenge on an1.com",
-      };
-    }
-    return { ok: true, status: 200, html, blocked: false, url: valid };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 500,
-      html: "",
-      blocked: false,
-      error: err?.message || "Fetch error",
-    };
-  } finally {
-    clearTimeout(timer);
   }
-}
 
-function extractImageFromSnippet(snippet = "") {
-  const m =
-    snippet.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/i) ||
-    snippet.match(/data-original=["']([^"']+)["']/i);
-  if (!m?.[1]) return null;
-  const u = toAn1Url(m[1]);
-  if (!u || /logo|icon|favicon|sprite/i.test(u)) return null;
-  return u;
-}
+  if (results.length === 0) {
+    for (const m of html.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+      const absUrl = toAbsUrl(m[1], baseUrl);
+      if (!absUrl || !isGameArticleUrl(absUrl) || seen.has(absUrl)) continue;
+      const titleText = stripTags(m[2] || "");
+      if (!titleText || titleText.length < 2 || titleText.length > 140) continue;
 
-function parseAn1Games(html = "", limit = 20) {
-  const byUrl = new Map();
-
-  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']*\.html)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
-    const fullMatch = m[0] || "";
-    const pageUrl = toAn1Url(m[1]);
-    const innerHtml = m[2] || "";
-    if (!isGameArticleUrl(pageUrl)) continue;
-
-    const slug = pageUrl.split("/").pop().replace(/\.html$/i, "");
-    const matchIndex = m.index ?? 0;
-
-    const windowBefore = html.slice(Math.max(0, matchIndex - 500), matchIndex);
-    const windowAfter = html.slice(
-      matchIndex + fullMatch.length,
-      matchIndex + fullMatch.length + 500
-    );
-
-    const image =
-      extractImageFromSnippet(innerHtml) ||
-      extractImageFromSnippet(windowBefore) ||
-      extractImageFromSnippet(windowAfter) ||
-      null;
-
-    const altMatch = (innerHtml + " " + windowBefore + " " + windowAfter).match(
-      /<img\b[^>]*\balt=["']([^"']+)["'][^>]*>/i
-    );
-    const headingMatch =
-      innerHtml.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i) ||
-      innerHtml.match(
-        /class=["'][^"']*(?:title|name|game-title)[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i
-      ) ||
-      windowAfter.match(/<h[2-6][^>]*>([\s\S]*?)<\/h[2-6]>/i);
-
-    const candidateRawTitle = headingMatch?.[1] || altMatch?.[1] || "";
-    const title = cleanGameTitle(candidateRawTitle, slug);
-    if (!title || title.length < 2) continue;
-
-    const existing = byUrl.get(pageUrl);
-    if (!existing) {
-      byUrl.set(pageUrl, {
-        id: slug,
-        source: "an1.com",
-        title,
-        image,
-        url: pageUrl,
+      seen.add(absUrl);
+      results.push({
+        title: titleText,
+        url: absUrl,
+        image: null,
       });
-    } else {
-      if (!existing.image && image) existing.image = image;
-      const isCurrentlySlug = existing.title.toLowerCase() === formatSlugTitle(slug).toLowerCase();
-      if (isCurrentlySlug && title.toLowerCase() !== formatSlugTitle(slug).toLowerCase()) {
-        existing.title = title;
-      }
     }
   }
 
-  return [...byUrl.values()].filter((g) => isGameArticleUrl(g.url)).slice(0, limit);
+  return results;
 }
 
-async function scrapeAn1Search(query, limit = 20) {
-  const q = String(query || "").trim();
-  const safeLimit = Math.min(30, Math.max(1, parseInt(limit, 10) || 20));
-  const qLower = q.toLowerCase();
-  const isNew = ["new", "latest", "recent"].includes(qLower);
-
-  const home = await fetchAn1Html(`${AN1_ORIGIN}/`, 8000);
-  const homeGames = home.ok && home.html ? parseAn1Games(home.html, 50) : [];
-
-  if (isNew) {
-    if (!home.ok) {
-      return {
-        ok: false,
-        source: AN1_ORIGIN,
-        endpoint: "/search",
-        query: q,
-        error: home.error,
-        blocked: home.blocked,
-        results: [],
-      };
-    }
-
-    return {
-      ok: homeGames.length > 0,
-      source: AN1_ORIGIN,
-      endpoint: "/search",
-      query: q,
-      category: "new",
-      total: Math.min(homeGames.length, safeLimit),
-      results: homeGames.slice(0, safeLimit),
-      ...(homeGames.length === 0 ? { error: "No games parsed from an1.com homepage" } : {}),
-    };
+async function resolveGamePage(queryOrUrl) {
+  const trimmed = String(queryOrUrl || "").trim();
+  if (/^https?:\/\//i.test(trimmed) && isGameArticleUrl(trimmed)) {
+    const { html, finalUrl } = await fetchHtml(trimmed);
+    return { url: finalUrl, html };
   }
 
-  const candidateSearchUrls = [
-    `${AN1_ORIGIN}/?do=search&subaction=search&q=${encodeURIComponent(q)}`,
-    `${AN1_ORIGIN}/index.php?do=search&subaction=search&story=${encodeURIComponent(q)}`,
-    `${AN1_ORIGIN}/search/${encodeURIComponent(q)}/`,
-  ];
-
-  let isBlocked = Boolean(home.blocked);
-  let lastError = home.error || `No games found on an1.com for "${q}"`;
-
-  for (const sUrl of candidateSearchUrls) {
-    const res = await fetchAn1Html(sUrl, 8000);
-    if (!res.ok) {
-      lastError = res.error || lastError;
-      if (res.blocked) isBlocked = true;
-      continue;
-    }
-    const parsed = parseAn1Games(res.html, safeLimit);
-    if (parsed.length > 0) {
-      return {
-        ok: true,
-        source: AN1_ORIGIN,
-        endpoint: "/search",
-        query: q,
-        total: parsed.length,
-        results: parsed,
-      };
-    }
+  if (trimmed.toLowerCase() === "new") {
+    const { html, finalUrl } = await fetchHtml(`${AN1_ORIGIN}/`);
+    const list = parseSearchResults(html, finalUrl);
+    if (!list.length) throw new Error("Could not load latest games from AN1");
+    const first = list[0];
+    const page = await fetchHtml(first.url);
+    return { url: page.finalUrl, html: page.html };
   }
 
-  const matchedFromHome = homeGames.filter(
-    (g) =>
-      g.title.toLowerCase().includes(qLower) ||
-      g.url.toLowerCase().includes(qLower.replace(/\s+/g, "-"))
-  );
-
-  if (matchedFromHome.length > 0) {
-    return {
-      ok: true,
-      source: AN1_ORIGIN,
-      endpoint: "/search",
-      query: q,
-      total: matchedFromHome.slice(0, safeLimit).length,
-      results: matchedFromHome.slice(0, safeLimit),
-    };
+  const searchUrl = `${AN1_ORIGIN}/?do=search&subaction=search&story=${encodeURIComponent(trimmed)}`;
+  const { html: searchHtml, finalUrl: searchFinal } = await fetchHtml(searchUrl);
+  const list = parseSearchResults(searchHtml, searchFinal);
+  if (!list.length) {
+    throw new Error(`No game found for query: ${trimmed}`);
   }
 
-  return {
-    ok: false,
-    source: AN1_ORIGIN,
-    endpoint: "/search",
-    query: q,
-    total: 0,
-    results: [],
-    blocked: isBlocked,
-    error: lastError,
-  };
+  const pick = list[0];
+  const page = await fetchHtml(pick.url);
+  return { url: page.finalUrl, html: page.html };
 }
 
-async function resolveAn1GamePage(query = "", gameUrl = "") {
-  if (gameUrl && isGameArticleUrl(gameUrl)) {
-    return { ok: true, url: toAn1Url(gameUrl) };
-  }
-  const q = String(query || "").trim();
-  if (!q) return { ok: false, error: "Provide 'q', 'search', or an1.com game 'url'" };
+function parseGameInfo(html, pageUrl) {
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
+  const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
 
-  const search = await scrapeAn1Search(q, 10);
-  if (search.ok && Array.isArray(search.results)) {
-    const validGame = search.results.find((r) => isGameArticleUrl(r?.url));
-    if (validGame) {
-      return {
-        ok: true,
-        url: validGame.url,
-        titleHint: validGame.title,
-        imageHint: validGame.image || null,
-      };
-    }
-  }
+  const rawTitle = h1Match?.[1] || ogTitle?.[1] || titleTag?.[1] || "";
+  const title = stripTags(rawTitle)
+    .replace(/\s*(?:APK|MOD|Download|AN1).*$/i, "")
+    .trim() || stripTags(rawTitle);
 
-  const slug = q
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  if (slug) {
-    const candidate = `${AN1_ORIGIN}/${slug}.html`;
-    if (isGameArticleUrl(candidate)) {
-      return { ok: true, url: candidate, guessedSlug: true };
-    }
-  }
+  const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+  const postImg = html.match(/<img[^>]+(?:data-src|src)=["']([^"']*\/uploads\/posts\/[^"']+)["']/i);
+  const image = toAbsUrl(ogImg?.[1] || postImg?.[1] || "", pageUrl);
 
-  return { ok: false, error: search.error || "Game page not found on an1.com" };
-}
-
-async function scrapeAn1Info(query = "", gameUrl = "") {
-  const resolved = await resolveAn1GamePage(query, gameUrl);
-  if (!resolved.ok || !resolved.url || !isGameArticleUrl(resolved.url)) {
-    return {
-      ok: false,
-      source: AN1_ORIGIN,
-      endpoint: "/info",
-      query,
-      error: resolved.error || "Valid game page not found on an1.com",
-    };
-  }
-
-  const page = await fetchAn1Html(resolved.url, 8000);
-  if (!page.ok || !page.html) {
-    return {
-      ok: false,
-      source: AN1_ORIGIN,
-      endpoint: "/info",
-      query,
-      url: resolved.url,
-      blocked: page.blocked,
-      error: page.error,
-    };
-  }
-
-  const html = page.html;
-  const slug = resolved.url.split("/").pop().replace(/\.html$/i, "");
-
-  const ogTitle = html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
-  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  const title = cleanGameTitle(ogTitle?.[1] || h1?.[1] || resolved.titleHint || query, slug);
-
-  const ogImage = html.match(/<meta\b[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/i);
-  const coverImage = (ogImage ? toAn1Url(ogImage[1]) : null) || resolved.imageHint || null;
-
-  const ogDesc =
-    html.match(/<meta\b[^>]*property=["']og:description["'][^>]*content=["']([^"']+)["']/i) ||
-    html.match(/<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i);
-  const descBlock = html.match(
-    /<div\b[^>]*class=["'][^"']*(?:description|desc|box_text|app-desc|spoiler)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
-  );
-  const description = stripTags(ogDesc?.[1] || descBlock?.[1] || "");
+  const metaDesc = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+  const descBlock = html.match(/<div[^>]*class="[^"]*(?:description|desc|text|entry)[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+  const description = stripTags(descBlock?.[1] || metaDesc?.[1] || "");
 
   const ssSet = new Set();
-  for (const m of html.matchAll(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["'][^>]*>/gi)) {
-    const imgUrl = toAn1Url(m[1]);
-    if (!imgUrl) continue;
-    if (/logo|icon|avatar|flag|sprite|banner|favicon/i.test(imgUrl)) continue;
-    if (/\.(?:jpg|jpeg|png|webp)(?:$|\?)/i.test(imgUrl)) {
-      ssSet.add(imgUrl);
-      if (ssSet.size >= 20) break;
+  for (const m of html.matchAll(/<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/gi)) {
+    const abs = toAbsUrl(m[1], pageUrl);
+    if (!abs) continue;
+    if (/\/uploads\/(?:screenshots|posts)\//i.test(abs) && !/avatar|icon|logo/i.test(abs)) {
+      ssSet.add(abs);
     }
   }
+  if (image) ssSet.add(image);
 
-  const ss = [...ssSet];
-  const image = coverImage || ss[0] || null;
+  const screenshots = [...ssSet];
 
   return {
-    ok: Boolean(title || description || image || ss.length > 0),
-    source: AN1_ORIGIN,
-    endpoint: "/info",
-    query,
-    url: resolved.url,
-    title: title || null,
-    description: description || null,
+    url: pageUrl,
+    title,
+    description,
     image,
-    screenshots: ss,
-    ss,
-    totalScreenshots: ss.length,
+    screenshots,
+    ss: screenshots,
+    totalScreenshots: screenshots.length,
   };
 }
 
-async function scrapeAn1Dl(query = "", gameUrl = "") {
-  const resolved = await resolveAn1GamePage(query, gameUrl);
-  if (!resolved.ok || !resolved.url || !isGameArticleUrl(resolved.url)) {
-    return {
-      ok: false,
-      source: AN1_ORIGIN,
-      endpoint: "/dl",
-      query,
-      error: resolved.error || "Valid game page not found on an1.com",
-    };
-  }
-
-  const page = await fetchAn1Html(resolved.url, 8000);
-  if (!page.ok || !page.html) {
-    return {
-      ok: false,
-      source: AN1_ORIGIN,
-      endpoint: "/dl",
-      query,
-      url: resolved.url,
-      blocked: page.blocked,
-      error: page.error,
-    };
-  }
-
-  const html = page.html;
-  const slug = resolved.url.split("/").pop().replace(/\.html$/i, "");
-  const ogTitle = html.match(/<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
-  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  const title = cleanGameTitle(ogTitle?.[1] || h1?.[1] || resolved.titleHint || query, slug);
-
+async function parseGameDownload(html, pageUrl, titleFallback = "") {
   const downloads = [];
   const seenUrls = new Set();
 
-  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
-    const href = toAn1Url(m[1]);
-    const label = stripTags(m[2]) || "AN1 Download";
-    if (!href || seenUrls.has(href) || href === AN1_ORIGIN || href === `${AN1_ORIGIN}/`) continue;
-    if (isImageOrScreenshotUrl(href)) continue;
+  for (const m of html.matchAll(/<a[^>]+href=["']([^"']*file_\d+[^"']*\.html)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    const abs = toAbsUrl(m[1], pageUrl);
+    if (!abs || seenUrls.has(abs)) continue;
+    seenUrls.add(abs);
+    const label = stripTags(m[2] || "") || "Download";
+    const size = extractSizeLabel(label);
+    downloads.push({ name: label, size, url: abs });
+  }
 
-    if (/\/download|\/dl\b|file_\d+[^"']*\.html|\.(?:apk|xapk|zip|obb)(?:$|\?)|download/i.test(href + " " + label)) {
-      seenUrls.add(href);
-      downloads.push({ name: label, url: href });
-      if (downloads.length >= 10) break;
+  if (downloads.length === 0) {
+    const idMatch = pageUrl.match(/\/(\d+)-[^/]+\.html/i);
+    if (idMatch?.[1]) {
+      const dwUrl = `${AN1_ORIGIN}/file_${idMatch[1]}-dw.html`;
+      const sizeMatch = html.match(/Download\s*\(([^)]+)\)/i);
+      const label = sizeMatch ? `Download (${sizeMatch[1].trim()})` : "Download";
+      downloads.push({
+        name: label,
+        size: extractSizeLabel(label),
+        url: dwUrl,
+      });
     }
   }
 
   const dl = downloads[0]?.url || null;
+  const primarySize = downloads.find((d) => d.size)?.size || null;
 
   return {
-    ok: Boolean(dl),
-    source: AN1_ORIGIN,
-    endpoint: "/dl",
-    query,
-    gamePageUrl: resolved.url,
-    title: title || null,
+    gamePageUrl: pageUrl,
+    title: titleFallback || null,
+    size: primarySize,
     dl,
     downloadUrl: dl,
     downloads,
-    ...(downloads.length === 0
-      ? { error: "No download link found on an1.com page (may require dynamic button/JS)" }
-      : {}),
   };
 }
 
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+    },
+  });
+}
+
 export default {
-  async fetch(req, ctx) {
-    if (req.method === "OPTIONS") {
-      return jsonRes({ ok: true }, 200, "BYPASS");
+  async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        },
+      });
     }
 
-    const url = new URL(req.url);
-    const route = url.pathname.replace(/\/+$/, "") || "/";
-    const bypassCache = url.searchParams.has("nocache") || url.searchParams.has("fresh");
-
-    const cache = caches.default;
-    const cacheKey = new Request(url.toString(), { method: "GET" });
-
-    if (req.method === "GET" && !bypassCache) {
-      const cached = await cache.match(cacheKey);
-      if (cached) {
-        const headers = new Headers(cached.headers);
-        headers.set("X-Cache", "HIT");
-        return new Response(cached.body, { status: cached.status, headers });
-      }
-    }
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const q = (url.searchParams.get("q") || url.searchParams.get("search") || "").trim();
+    const targetUrl = (url.searchParams.get("url") || "").trim();
 
     try {
-      const q = (
-        url.searchParams.get("q") ||
-        url.searchParams.get("search") ||
-        url.searchParams.get("name") ||
-        ""
-      ).trim();
-
-      const gameUrl = (
-        url.searchParams.get("url") ||
-        url.searchParams.get("page") ||
-        url.searchParams.get("dl") ||
-        ""
-      ).trim();
-
-      if (route === "/search") {
-        if (!q) {
-          return jsonRes(
-            { ok: false, source: AN1_ORIGIN, error: "Query parameter 'q' or 'search' is required" },
-            400,
-            "BYPASS"
-          );
-        }
-        const limit = url.searchParams.get("limit") || "20";
-        const data = await scrapeAn1Search(q, limit);
-        const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
-      }
-
-      if (route === "/info") {
-        if (!q && !gameUrl) {
-          return jsonRes(
-            {
-              ok: false,
-              source: AN1_ORIGIN,
-              error: "Query parameter 'q', 'search', or 'url' is required",
-            },
-            400,
-            "BYPASS"
-          );
-        }
-        const data = await scrapeAn1Info(q, gameUrl);
-        const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
-      }
-
-      if (route === "/dl") {
-        if (!q && !gameUrl) {
-          return jsonRes(
-            {
-              ok: false,
-              source: AN1_ORIGIN,
-              error: "Query parameter 'q', 'search', or 'url' is required",
-            },
-            400,
-            "BYPASS"
-          );
-        }
-        const data = await scrapeAn1Dl(q, gameUrl);
-        const resp = jsonRes(data, data.ok ? 200 : 404, "MISS");
-        if (data.ok && !bypassCache && ctx?.waitUntil) ctx.waitUntil(cache.put(cacheKey, resp.clone()));
-        return resp;
-      }
-
-      return jsonRes(
-        {
-          ok: false,
+      if (pathname === "/") {
+        return jsonResponse({
+          creator: CREATOR,
+          ok: true,
           source: AN1_ORIGIN,
-          error: "Use /search, /info, or /dl",
-          endpoints: [
-            "/search?q=new",
-            "/search?search=new",
-            "/search?q=<keyword>",
-            "/info?q=<game>",
-            "/dl?q=<game>",
-          ],
-        },
-        404,
-        "BYPASS"
-      );
+          endpoints: {
+            search: "/search?q=new or /search?q=<game>",
+            info: "/info?q=<game> or /info?url=<an1_game_url>",
+            dl: "/dl?q=<game> or /dl?url=<an1_game_url>",
+          },
+        });
+      }
+
+      if (pathname === "/search") {
+        if (!q) {
+          return jsonResponse({ creator: CREATOR, ok: false, error: "Missing query parameter 'q'" }, 400);
+        }
+
+        const isNew = q.toLowerCase() === "new";
+        const fetchTarget = isNew
+          ? `${AN1_ORIGIN}/`
+          : `${AN1_ORIGIN}/?do=search&subaction=search&story=${encodeURIComponent(q)}`;
+
+        const { html, finalUrl } = await fetchHtml(fetchTarget);
+        const results = parseSearchResults(html, finalUrl);
+
+        return jsonResponse({
+          creator: CREATOR,
+          ok: true,
+          source: AN1_ORIGIN,
+          endpoint: "/search",
+          query: q,
+          ...(isNew ? { category: "new" } : {}),
+          total: results.length,
+          results,
+        });
+      }
+
+      if (pathname === "/info") {
+        const input = targetUrl || q;
+        if (!input) {
+          return jsonResponse({ creator: CREATOR, ok: false, error: "Missing 'q' or 'url'" }, 400);
+        }
+
+        const resolved = await resolveGamePage(input);
+        const info = parseGameInfo(resolved.html, resolved.url);
+
+        return jsonResponse({
+          creator: CREATOR,
+          ok: true,
+          source: AN1_ORIGIN,
+          endpoint: "/info",
+          query: q || input,
+          ...info,
+        });
+      }
+
+      if (pathname === "/dl") {
+        const input = targetUrl || q;
+        if (!input) {
+          return jsonResponse({ creator: CREATOR, ok: false, error: "Missing 'q' or 'url'" }, 400);
+        }
+
+        const resolved = await resolveGamePage(input);
+        const info = parseGameInfo(resolved.html, resolved.url);
+        const dlInfo = await parseGameDownload(resolved.html, resolved.url, info.title);
+
+        return jsonResponse({
+          creator: CREATOR,
+          ok: Boolean(dlInfo.dl),
+          source: AN1_ORIGIN,
+          endpoint: "/dl",
+          query: q || input,
+          ...dlInfo,
+        });
+      }
+
+      return jsonResponse({ creator: CREATOR, ok: false, error: "Endpoint not found" }, 404);
     } catch (err) {
-      return jsonRes(
-        { ok: false, source: AN1_ORIGIN, error: err?.message || "Server error" },
-        500,
-        "BYPASS"
+      return jsonResponse(
+        {
+          creator: CREATOR,
+          ok: false,
+          error: err.message || "Internal error",
+        },
+        500
       );
     }
   },
