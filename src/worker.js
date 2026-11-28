@@ -46,6 +46,18 @@ function stripTags(html = "") {
     .trim();
 }
 
+function cleanGameTitle(raw = "") {
+  const cleaned = stripTags(raw)
+    .replace(/^Download\s+/i, "")
+    .replace(/\s+free\s+on\s+android.*$/i, "")
+    .replace(/\s+for\s+android.*$/i, "")
+    .replace(/\s*\|\s*AN1.*$/i, "")
+    .replace(/\s*-\s*AN1.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || stripTags(raw);
+}
+
 function toAbsUrl(href = "", base = AN1_ORIGIN) {
   if (!href) return null;
   try {
@@ -103,8 +115,8 @@ function parseSearchResults(html, baseUrl = AN1_ORIGIN) {
     const absUrl = toAbsUrl(hrefMatch[1], baseUrl);
     if (!absUrl || !isGameArticleUrl(absUrl) || seen.has(absUrl)) continue;
 
-    const titleAttr = block.match(/(?:title|alt)=["']([^"']{2,160})["']/i);
-    const titleText = stripTags(titleAttr?.[1] || hrefMatch[2] || "");
+    const titleAttr = block.match(/(?:title|alt)=["']([^"']{2,180})["']/i);
+    const titleText = cleanGameTitle(titleAttr?.[1] || hrefMatch[2] || "");
     if (!titleText) continue;
 
     const imgMatch = block.match(/<img[^>]+(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i);
@@ -122,7 +134,7 @@ function parseSearchResults(html, baseUrl = AN1_ORIGIN) {
     for (const m of html.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
       const absUrl = toAbsUrl(m[1], baseUrl);
       if (!absUrl || !isGameArticleUrl(absUrl) || seen.has(absUrl)) continue;
-      const titleText = stripTags(m[2] || "");
+      const titleText = cleanGameTitle(m[2] || "");
       if (!titleText || titleText.length < 2 || titleText.length > 140) continue;
 
       seen.add(absUrl);
@@ -171,9 +183,7 @@ function parseGameInfo(html, pageUrl) {
   const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
 
   const rawTitle = h1Match?.[1] || ogTitle?.[1] || titleTag?.[1] || "";
-  const title = stripTags(rawTitle)
-    .replace(/\s*(?:APK|MOD|Download|AN1).*$/i, "")
-    .trim() || stripTags(rawTitle);
+  const title = cleanGameTitle(rawTitle);
 
   const ogImg = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
   const postImg = html.match(/<img[^>]+(?:data-src|src)=["']([^"']*\/uploads\/posts\/[^"']+)["']/i);
